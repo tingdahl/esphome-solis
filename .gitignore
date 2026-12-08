@@ -1,0 +1,17 @@
+# Local secrets (never commit)
+/secrets.yaml
+
+# ESPHome build artifacts and storage (contains resolved secrets)
+/.esphome/
+
+# Local Python virtual environment
+/.venv/
+__pycache__/
+*.py[cod]
+
+# Editor and OS files
+.DS_Store
+*~
+*.swp
+.vscode/
+.idea/

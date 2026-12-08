@@ -1,0 +1,213 @@
+esphome:
+  name: solis-rs485-sniffer
+  friendly_name: Solis RS485 Sniffer
+
+esp32:
+  board: m5stack-atom
+  framework:
+    type: esp-idf
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+logger:
+  level: INFO
+  baud_rate: 0
+
+uart:
+  id: modbus_uart
+  tx_pin: GPIO19
+  rx_pin: GPIO22
+  rx_buffer_size: 512
+  baud_rate: 9600
+  data_bits: 8
+  parity: NONE
+  stop_bits: 1
+
+modbus:
+  id: solis_bus
+  uart_id: modbus_uart
+  role: server
+
+sensor:
+  # --- Battery Power & State (from 33132..33217 block) ---
+  - platform: template
+    id: bat_soc
+    name: "Solis Battery SOC"
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - throttle_average: 5s
+
+  - platform: template
+    id: bat_voltage
+    name: "Solis Battery Voltage"
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - throttle_average: 5s
+
+  - platform: template
+    id: bat_power
+    name: "Solis Battery Power"
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - throttle_average: 2s
+
+  # --- Cumulative Lifetime Battery Energy (32-bit registers, 1 kWh resolution) ---
+  - platform: template
+    id: bat_charge_total
+    name: "Solis Battery Charge Total"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  - platform: template
+    id: bat_discharge_total
+    name: "Solis Battery Discharge Total"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  # --- Cumulative Lifetime Grid Energy (32-bit registers, 1 kWh resolution) ---
+  - platform: template
+    id: grid_import_total
+    name: "Solis Grid Import Total"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  - platform: template
+    id: grid_export_total
+    name: "Solis Grid Export Total"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  # --- Solar PV Power & Cumulative Energy (from 33048..33058 block) ---
+  - platform: template
+    id: pv_power
+    name: "Solis PV Total Power"
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - throttle_average: 2s
+
+  - platform: integration
+    name: "Solis PV Energy"
+    sensor: pv_power
+    time_unit: h
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 2
+    restore: true
+    filters:
+      - multiply: 0.001
+
+  # --- 3-Phase Grid / Meter Power (from 33250..33264 block) ---
+  - platform: template
+    id: grid_power
+    name: "Solis Meter Active Power"
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - throttle_average: 2s
+
+modbus_monitor:
+  modbus_id: solis_bus
+  on_response:
+    then:
+      - lambda: |-
+          // Filter for Solis inverter (address 1), FC 0x04 (Read Input Registers)
+          if (address != 1 || request.size() < 5 || response.size() < 4) return;
+          if (request[0] != 0x04 || response[0] != 0x04) return;
+
+          uint16_t start = (request[1] << 8) | request[2];
+          uint16_t count = (request[3] << 8) | request[4];
+          uint8_t byte_count = response[1];
+          if (byte_count != count * 2 || response.size() < 2 + byte_count) return;
+
+          const uint8_t *d = &response[2];
+
+          auto has_reg = [&](uint16_t reg, uint16_t len) -> bool {
+            return reg >= start && (reg + len) <= (start + count);
+          };
+          auto get_u16 = [&](uint16_t reg) -> uint16_t {
+            size_t idx = (reg - start) * 2;
+            return (uint16_t(d[idx]) << 8) | d[idx + 1];
+          };
+          auto get_u32 = [&](uint16_t reg) -> uint32_t {
+            size_t idx = (reg - start) * 2;
+            return (uint32_t(d[idx]) << 24) | (uint32_t(d[idx + 1]) << 16) |
+                   (uint32_t(d[idx + 2]) << 8) | uint32_t(d[idx + 3]);
+          };
+          auto get_s32 = [&](uint16_t reg) -> int32_t {
+            return static_cast<int32_t>(get_u32(reg));
+          };
+
+          // Battery state & signed power (inside 33132..33217)
+          if (has_reg(33133, 1)) id(bat_voltage)->publish_state(get_u16(33133) * 0.1f);
+          if (has_reg(33139, 1)) id(bat_soc)->publish_state(get_u16(33139));
+          if (has_reg(33135, 1) && has_reg(33149, 2)) {
+            float pwr = static_cast<float>(get_u32(33149));
+            if (get_u16(33135) == 1) pwr = -pwr;
+            id(bat_power)->publish_state(pwr);
+          }
+
+          // Lifetime cumulative battery & grid counters (U32 in 1 kWh units, inside 33132..33217)
+          if (has_reg(33161, 2)) id(bat_charge_total)->publish_state(get_u32(33161));
+          if (has_reg(33165, 2)) id(bat_discharge_total)->publish_state(get_u32(33165));
+          if (has_reg(33169, 2)) id(grid_import_total)->publish_state(get_u32(33169));
+          if (has_reg(33173, 2)) id(grid_export_total)->publish_state(get_u32(33173));
+
+          // PV telemetry (inside 33048..33058)
+          if (has_reg(33057, 2)) id(pv_power)->publish_state(get_u32(33057));
+
+          // 3-phase Grid / Meter power: sum L1 (33257) + L2 (33259) + L3 (33261), inverted so + = import
+          if (has_reg(33257, 6)) {
+            int32_t l1 = get_s32(33257);
+            int32_t l2 = get_s32(33259);
+            int32_t l3 = get_s32(33261);
+            id(grid_power)->publish_state(-(l1 + l2 + l3));
+          }
