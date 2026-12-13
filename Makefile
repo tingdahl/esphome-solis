@@ -5,9 +5,14 @@ PYTHON ?= python3
 ESPHOME := $(VENV)/bin/python -m esphome
 DEVICE ?= OTA
 
+# Shadow battery MPC (AppDaemon app on Home Assistant)
+MPC_APP ?= shadow_battery_mpc.py
+MPC_HOST ?= root@jakob
+MPC_DEST ?= /app_configs/a0d7b954_appdaemon/apps
+
 .DEFAULT_GOAL := help
 
-.PHONY: help setup check check-secrets build upload deploy run logs clean distclean
+.PHONY: help setup check check-secrets build upload deploy run logs clean distclean test-mpc check-mpc deploy-mpc
 
 help:
 	@echo "Solis RS485 Sniffer (ESPHome)"
@@ -20,6 +25,9 @@ help:
 	@echo "  upload     Upload already-compiled firmware (DEVICE=$(DEVICE))"
 	@echo "  run        Compile, upload, and stream device logs (DEVICE=$(DEVICE))"
 	@echo "  logs       Stream logs from device (DEVICE=$(DEVICE))"
+	@echo "  test-mpc   Run offline unit tests for $(MPC_APP)"
+	@echo "  check-mpc  Run the tests and byte-compile $(MPC_APP)"
+	@echo "  deploy-mpc scp $(MPC_APP) to $(MPC_HOST):$(MPC_DEST) (runs check-mpc first)"
 	@echo "  clean      Clean ESPHome build, idedata, and storage caches"
 	@echo "  distclean  Remove .esphome cache and $(VENV) (preserves $(SECRETS))"
 	@echo ""
@@ -74,3 +82,12 @@ clean:
 
 distclean:
 	rm -rf .esphome "$(VENV)"
+
+test-mpc:
+	python3 -m unittest discover -s tests
+
+check-mpc: test-mpc
+	python3 -m py_compile $(MPC_APP)
+
+deploy-mpc: check-mpc
+	scp $(MPC_APP) $(MPC_HOST):$(MPC_DEST)

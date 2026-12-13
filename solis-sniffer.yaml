@@ -96,6 +96,17 @@ sensor:
     lambda: |-
       return (id(bat_direction).state == 1.0f) ? -x : x;
 
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    name: "Solis Inverter Active Power"
+    address: 33151
+    register_type: read
+    value_type: S_DWORD
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+
   # --- Cumulative Lifetime Battery Energy (32-bit registers, 1 kWh resolution) ---
   - platform: modbus_controller
     modbus_controller_id: solis
@@ -198,26 +209,44 @@ sensor:
   - platform: modbus_controller
     modbus_controller_id: solis
     id: meter_l1
-    internal: true
+    name: "Solis Meter Power L1"
     address: 33257
     register_type: read
     value_type: S_DWORD
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - multiply: -1
 
   - platform: modbus_controller
     modbus_controller_id: solis
     id: meter_l2
-    internal: true
+    name: "Solis Meter Power L2"
     address: 33259
     register_type: read
     value_type: S_DWORD
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - multiply: -1
 
   - platform: modbus_controller
     modbus_controller_id: solis
     id: meter_l3
-    internal: true
+    name: "Solis Meter Power L3"
     address: 33261
     register_type: read
     value_type: S_DWORD
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 0
+    filters:
+      - multiply: -1
 
   - platform: template
     name: "Solis Meter Active Power"
@@ -230,4 +259,74 @@ sensor:
       if (std::isnan(id(meter_l1).state) || std::isnan(id(meter_l2).state) || std::isnan(id(meter_l3).state)) {
         return {};
       }
-      return -(id(meter_l1).state + id(meter_l2).state + id(meter_l3).state);
+      return id(meter_l1).state + id(meter_l2).state + id(meter_l3).state;
+
+  - platform: template
+    name: "Solis Max Phase Import Current"
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      if (std::isnan(id(meter_l1).state) || std::isnan(id(meter_l2).state) || std::isnan(id(meter_l3).state)) {
+        return {};
+      }
+      float max_w = std::max(0.0f, std::max(id(meter_l1).state, std::max(id(meter_l2).state, id(meter_l3).state)));
+      return max_w / 230.0f;
+
+  # --- Read-only Control & Mode Holding Registers (FC 0x03) ---
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    name: "Solis Storage Control Mode"
+    address: 43110
+    register_type: holding
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    name: "Solis RC Force Mode"
+    address: 43135
+    register_type: holding
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    name: "Solis RC Force Power"
+    address: 43136
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - multiply: 10
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    name: "Solis Advanced Switches"
+    address: 43483
+    register_type: holding
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 300s

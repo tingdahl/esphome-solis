@@ -1,0 +1,869 @@
+import bisect
+import json
+import os
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+import math
+from zoneinfo import ZoneInfo
+import appdaemon.plugins.hass.hassapi as hass
+import numpy as np
+from scipy.optimize import linprog
+
+WEATHER_ENTITY = "weather.smhi_home"
+LOCAL_TZ = ZoneInfo("Europe/Stockholm")
+
+BAT_CAPACITY_KWH = 11.52
+SOC_FLOOR_PCT = 11.0
+SOC_CEIL_PCT = 100.0
+E_MIN = BAT_CAPACITY_KWH * (SOC_FLOOR_PCT / 100.0)
+E_MAX = BAT_CAPACITY_KWH * (SOC_CEIL_PCT / 100.0)
+P_CHG_MAX_KW = 9.0
+P_IMP_MAX_KW = 12.0  # 3x230V 20A fuses = 13.8 kW; leave ~1.8 kW phase-imbalance headroom
+P_DIS_MAX_KW = 8.0
+P_EXP_MAX_KW = 8.0
+ETA_CHG = 0.94
+ETA_DIS = 0.94
+DT = 0.25
+LOAD_SCALE = 1.0
+
+# --- Heat pump price-aware heating load + base load model ---
+T_BAL_C = 13.5                 # balance point; above it only standby draw
+STANDBY_KWH_DAY = 2.438        # kWh/day at/above T_BAL_C (hot water etc.)
+SLOPE_KWH_PER_C = 1.187        # kWh/day per degC below T_BAL_C
+SLOPE_BELOW_0_EXTRA = 1.037    # additional kWh/day per degC below 0 degC
+DAILY_CAP_KWH = 60.0           # raised: 12 Dec drew >4 kWh/h on NIBE
+MAX_SLOT_KW = 5.0              # raised from 3.5 (12 Dec hours of 4.1-4.3 kWh seen)
+QUANTILE_WEIGHTS = [1.233, 1.119, 1.051, 0.883, 0.715]
+BASE_LOAD_KW = [
+    [0.597, 0.767, 0.589, 0.583, 0.598, 0.476, 0.485, 0.599, 0.241, 0.126, 0.089, 0.183,
+     0.090, 0.138, 0.099, 0.162, 0.349, 0.683, 0.494, 0.580, 0.930, 0.852, 0.833, 0.619],
+    [0.679, 0.643, 0.547, 0.466, 0.537, 0.578, 0.472, 0.562, 0.651, 0.442, 0.300, 0.218,
+     0.150, 0.295, 0.402, 0.375, 0.529, 0.802, 0.829, 0.859, 1.127, 0.996, 0.890, 0.901],
+]
+
+
+def daily_hp_kwh(mean_temp_c):
+    e = (
+        STANDBY_KWH_DAY
+        + SLOPE_KWH_PER_C * max(0.0, T_BAL_C - mean_temp_c)
+        + SLOPE_BELOW_0_EXTRA * max(0.0, -mean_temp_c)
+    )
+    return min(DAILY_CAP_KWH, max(0.0, e))
+
+
+def _rank_quantiles(prices):
+    n = len(prices)
+    if n < 2:
+        return [0.5] * n
+    srt = sorted(prices)
+    out = []
+    for x in prices:
+        lo = bisect.bisect_left(srt, x)
+        eq = bisect.bisect_right(srt, x) - lo
+        out.append((lo + (eq - 1) / 2.0) / (n - 1))
+    return out
+
+
+def _weight(q):
+    return QUANTILE_WEIGHTS[min(len(QUANTILE_WEIGHTS) - 1, int(q * len(QUANTILE_WEIGHTS)))]
+
+
+def _distribute(total_kwh, weights, slot_h, cap_kw):
+    """Split total_kwh by weights, cap each slot, redistribute excess."""
+    n = len(weights)
+    cap = cap_kw * slot_h
+    e = [0.0] * n
+    free = list(range(n))
+    rem = min(total_kwh, cap * n)
+    while free and rem > 1e-9:
+        ws = sum(weights[i] for i in free) or float(len(free))
+        over = False
+        for i in free:
+            if rem * (weights[i] or 1.0) / ws > cap - e[i] + 1e-12:
+                over = True
+        if not over:
+            for i in free:
+                e[i] += rem * (weights[i] or 1.0) / ws
+            break
+        nxt = []
+        for i in free:
+            share = rem * (weights[i] or 1.0) / ws
+            if share >= cap - e[i]:
+                rem -= cap - e[i]
+                e[i] = cap
+            else:
+                nxt.append(i)
+        free = nxt
+    return e
+
+
+def estimate_heating_profile_kw(slots, slot_minutes=15, scale=1.0):
+    """slots: chronological dicts {temp_c, price, day_key}. Returns kW per slot.
+    scale: learned multiplier on the daily heating curve (see LoadLearner.hp_scale)."""
+    slot_h = slot_minutes / 60.0
+    per_day = defaultdict(list)
+    for i, s in enumerate(slots):
+        per_day[s["day_key"]].append(i)
+    out = [0.0] * len(slots)
+    full_day = 24.0 / slot_h
+    for idx in per_day.values():
+        temps = [slots[i]["temp_c"] for i in idx]
+        total = daily_hp_kwh(sum(temps) / len(temps)) * scale * len(idx) / full_day
+        q = _rank_quantiles([slots[i]["price"] for i in idx])
+        e = _distribute(total, [_weight(x) for x in q], slot_h, MAX_SLOT_KW)
+        for i, ei in zip(idx, e):
+            out[i] = ei / slot_h
+    return out
+
+
+def estimate_base_load_kw(hour_local, is_weekend=False, profile=None):
+    """profile: [[24 weekday], [24 weekend]] learned from the last 2 weeks; else static fallback."""
+    table = profile if profile is not None else BASE_LOAD_KW
+    return table[1 if is_weekend else 0][int(hour_local) % 24]
+
+
+# --- Annex heating (low setpoints, driven by input_numbers) ---
+# daily kWh = k * max(0, setpoint - outdoor_temp)  [k in kWh/day per degC]
+# energy_entity=None -> no energy counter: k stays at the prior and the modelled energy is
+# removed from the learned base load. Priors from the 12 Dec dashboard (~3.5 kWh Annex heat
+# pump, ~3.5 kWh floor heating in 15 h); the learner replaces them for groups with a counter.
+ANNEX_GROUPS = {
+    "annex_hp": {"energy_entity": "sensor.varmepump_energy",
+                 "setpoint_entity": "input_number.annex_target_temperature", "k0": 0.33},
+    "floor_badrum_hall": {"energy_entity": None,   # add the floor-heating kWh sensor here
+                          "setpoint_entity": "input_number.annex_badrum_hall_target_temperature",
+                          "k0": 0.40},
+    # "forrad": {"energy_entity": None, "setpoint_entity": "input_number.forrad_temperatur", "k0": ...},
+}
+ANNEX_PRIOR_DEGDAYS = 3.0      # prior weight (degC*days) when blending k with the learned value
+ANNEX_K_MIN_F, ANNEX_K_MAX_F = 0.3, 3.0
+
+
+def estimate_annex_kw(temp_c, setpoints, k_by_group):
+    """Thermostat load: flat kW = sum k * max(0, setpoint - T) / 24."""
+    return sum(
+        k_by_group[g] * max(0.0, setpoints[g] - temp_c) / 24.0
+        for g in ANNEX_GROUPS if g in setpoints
+    )
+
+
+# --- Rolling 2-week learner for base load, heating bias and Annex slopes ---
+# True whole-house energy = grid import - export + PV + battery discharge - battery charge.
+# (Grid net alone is NOT house load once a battery/PV is behind the meter.)
+ENT_IMPORT = "sensor.tibber_cb8158ec4600_1_0_1_8_0"
+ENT_EXPORT = "sensor.tibber_cb8158ec4600_1_0_2_8_0"
+ENT_PV = "sensor.energi_solis_inverter_solis_pv_lifetime_energy"
+ENT_BAT_CHG = "sensor.energi_solis_inverter_solis_battery_charge_total"
+ENT_BAT_DIS = "sensor.energi_solis_inverter_solis_battery_discharge_total"
+ENT_HP = "sensor.tot_consumption_33824"     # NIBE; verify it matches the dashboard's NIBE bar
+ENT_TEMP = "sensor.current_outdoor_temperature_bt1_30002"
+LEARN_WINDOW_DAYS = 14
+LEARN_PRIOR_SAMPLES = 4.0      # static table counts as this many 15-min samples per bucket
+HP_SCALE_MIN, HP_SCALE_MAX, HP_SCALE_MIN_DAYS = 0.8, 1.6, 3
+RESIDUAL_T_REF_C = 15.0        # balance point degC for untracked thermostat/electric heating
+RESIDUAL_BETA_PRIOR_WEIGHT = 25.0  # ridge penalty (h * degC^2) shrinking beta toward 0
+RESIDUAL_BETA_MIN_HOURS = 24.0
+RESIDUAL_BETA_MIN_SXX = 10.0   # minimum within-bucket weighted temp variance (h * degC^2)
+RESIDUAL_BETA_MAX_KW_PER_C = 0.5
+
+
+def estimate_residual_heating_kw(temp_c, beta):
+    """Untracked temperature-driven load: beta * max(0, RESIDUAL_T_REF_C - temp_c) [kW]."""
+    return max(0.0, beta) * max(0.0, RESIDUAL_T_REF_C - temp_c)
+
+
+def terminal_energy_value(buy_prices: list) -> float:
+    """Value (SEK per internal kWh) of energy left in the battery at horizon end.
+
+    Uses median buy price * ETA_DIS (clamped >= 0): high enough to prevent dumping
+    charge into below-median slots before 14:00 prices arrive, low enough not to
+    force grid charging at above-median prices just to hoard at midnight.
+    """
+    if not buy_prices:
+        return 0.0
+    srt = sorted(buy_prices)
+    mid = len(srt) // 2
+    med = srt[mid] if len(srt) % 2 else 0.5 * (srt[mid - 1] + srt[mid])
+    return max(0.0, med * ETA_DIS)
+
+
+class LoadLearner:
+    """Samples cumulative energy counters every run, keeps a rolling window on disk."""
+
+    def __init__(self, path, window_days=LEARN_WINDOW_DAYS):
+        self.path = path
+        self.window_s = window_days * 86400
+        self.records = []   # {ts, dt_h, house, hp, temp, h, we, day, g:{grp:{e, x}}}
+        self.last = None    # {ts, c: {name: kWh}}
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+            self.records = data.get("records", [])
+            self.last = data.get("last")
+        except Exception:
+            pass
+
+    def add_sample(self, ts, counters, temp_c, local_dt, setpoints):
+        """counters: kWh totals for imp/exp/pv/chg/dis/hp plus 'g_<group>' for metered Annex
+        groups. setpoints: {group: degC}. Returns True if a record was added."""
+        prev, self.last = self.last, {"ts": ts, "c": counters}
+        added = False
+        if prev is not None and set(prev["c"]) == set(counters):
+            dt_h = (ts - prev["ts"]) / 3600.0
+            d = {k: counters[k] - prev["c"][k] for k in counters}
+            # guard: gaps, restarts, counter resets/glitches
+            if 0.02 <= dt_h <= 0.5 and all(v >= -1e-6 for v in d.values()):
+                house = d["imp"] - d["exp"] + d["pv"] + d["dis"] - d["chg"]
+                if house >= 0 and d["hp"] <= house + 0.05 and house / dt_h < 25:
+                    mid = local_dt - (local_dt - local_dt.fromtimestamp(prev["ts"], local_dt.tzinfo)) / 2
+                    g = {}
+                    for name, sp in setpoints.items():
+                        g[name] = {"e": d.get("g_" + name),
+                                   "x": max(0.0, sp - temp_c) * dt_h / 24.0}
+                    self.records.append({
+                        "ts": ts, "dt_h": dt_h, "house": house, "hp": d["hp"],
+                        "temp": temp_c, "h": mid.hour, "we": mid.weekday() >= 5,
+                        "day": mid.strftime("%Y-%m-%d"), "g": g,
+                    })
+                    added = True
+        cutoff = ts - self.window_s
+        self.records = [r for r in self.records if r["ts"] >= cutoff]
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({"records": self.records, "last": self.last}, fh)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+        return added
+
+    def annex_k(self):
+        """kWh/day per degC for each Annex group: learned (blended with prior) if metered."""
+        out = {}
+        for name, cfg in ANNEX_GROUPS.items():
+            k0 = cfg["k0"]
+            if cfg["energy_entity"] is None:
+                out[name] = k0
+                continue
+            se = sx = 0.0
+            for r in self.records:
+                gr = r.get("g", {}).get(name)
+                if gr and gr["e"] is not None:
+                    se += gr["e"]
+                    sx += gr["x"]
+            k = (se + k0 * ANNEX_PRIOR_DEGDAYS) / (sx + ANNEX_PRIOR_DEGDAYS)
+            out[name] = max(k0 * ANNEX_K_MIN_F, min(k0 * ANNEX_K_MAX_F, k))
+        return out
+
+    def residual_model(self):
+        """Decompose (house - NIBE - Annex) kW into hourly base load + beta * max(0, T_ref - T).
+
+        Uses fixed-effects WLS within each (is_weekend, hour) bucket so diurnal shape
+        does not bias beta, then subtracts beta * x from each sample before averaging.
+        Returns ([[24 weekday], [24 weekend]], beta_kw_per_c).
+        """
+        ks = self.annex_k()
+        samples = []
+        bucket_w = defaultdict(float)
+        bucket_wx = defaultdict(float)
+        bucket_wy = defaultdict(float)
+        total_hours = 0.0
+
+        for r in self.records:
+            w = r["dt_h"]
+            if w <= 0:
+                continue
+            annex = 0.0
+            for name, gr in r.get("g", {}).items():
+                annex += gr["e"] if gr["e"] is not None else ks.get(name, 0.0) * gr["x"]
+            y = max(0.0, r["house"] - r["hp"] - annex) / w
+            x = max(0.0, RESIDUAL_T_REF_C - r["temp"])
+            key = (r["we"], r["h"])
+            samples.append((key, w, x, y))
+            bucket_w[key] += w
+            bucket_wx[key] += w * x
+            bucket_wy[key] += w * y
+            total_hours += w
+
+        sxx = sxy = 0.0
+        for key, w, x, y in samples:
+            bw = bucket_w[key]
+            dx = x - bucket_wx[key] / bw
+            dy = y - bucket_wy[key] / bw
+            sxx += w * dx * dx
+            sxy += w * dx * dy
+
+        if total_hours >= RESIDUAL_BETA_MIN_HOURS and sxx >= RESIDUAL_BETA_MIN_SXX:
+            beta = sxy / (sxx + RESIDUAL_BETA_PRIOR_WEIGHT)
+            beta = max(0.0, min(RESIDUAL_BETA_MAX_KW_PER_C, beta))
+        else:
+            beta = 0.0
+
+        base_sums = defaultdict(float)
+        for key, w, x, y in samples:
+            base_sums[key] += w * (y - beta * x)
+
+        k_h = LEARN_PRIOR_SAMPLES * 0.25
+        out = []
+        for we in (False, True):
+            row = []
+            for h in range(24):
+                prior = BASE_LOAD_KW[1 if we else 0][h]
+                key = (we, h)
+                val = (base_sums[key] + prior * k_h) / (bucket_w[key] + k_h)
+                row.append(max(0.0, val))
+            out.append(row)
+        return out, beta
+
+    def base_profile(self):
+        """Mean residual base load kW per [weekend][hour] after removing thermal slope."""
+        return self.residual_model()[0]
+
+    def hp_scale(self):
+        """Actual / modelled daily NIBE energy over complete days in the window."""
+        days = defaultdict(lambda: [0.0, 0.0, 0.0])  # hours, hp kWh, temp*hours
+        for r in self.records:
+            a = days[r["day"]]
+            a[0] += r["dt_h"]
+            a[1] += r["hp"]
+            a[2] += r["temp"] * r["dt_h"]
+        act = mod = 0.0
+        n = 0
+        for hrs, hp, th in days.values():
+            if hrs >= 20.0:
+                act += hp * 24.0 / hrs
+                mod += daily_hp_kwh(th / hrs)
+                n += 1
+        if n < HP_SCALE_MIN_DAYS or mod <= 0:
+            return 1.0
+        return max(HP_SCALE_MIN, min(HP_SCALE_MAX, act / mod))
+
+
+# --- Clear-sky maximum PV output model (Uddevalla) ---
+_LAT, _LON = 58.3455, 11.9440
+_A, _K, _C, _TILT, _PAZ = 4709.42, 0.0899577, 0.184167, 9.31728, 223.105
+_SA, _SE = 18.0, 5.5
+_RBF = (
+    (50, -2, -0.16572),
+    (50, 3, -0.00000),
+    (50, 8, -0.15652),
+    (70, -2, -0.50517),
+    (70, 3, 0.35058),
+    (70, 8, -0.29063),
+    (70, 13, 0.21248),
+    (70, 18, -0.60000),
+    (70, 23, -0.60000),
+    (90, 3, -0.46589),
+    (90, 8, 0.60000),
+    (90, 13, -0.39705),
+    (90, 18, 0.54638),
+    (90, 23, 0.33140),
+    (90, 28, 0.32558),
+    (90, 33, -0.50746),
+    (110, 3, 0.60000),
+    (110, 8, -0.48985),
+    (110, 13, -0.16646),
+    (110, 18, -0.60000),
+    (110, 23, -0.60000),
+    (110, 28, 0.08135),
+    (110, 33, 0.01191),
+    (110, 38, -0.09326),
+    (110, 43, 0.31535),
+    (130, -2, -0.60000),
+    (130, 3, -0.03640),
+    (130, 8, -0.50367),
+    (130, 13, 0.60000),
+    (130, 18, 0.60000),
+    (130, 23, 0.60000),
+    (130, 28, -0.10927),
+    (130, 33, 0.27407),
+    (130, 38, -0.19493),
+    (130, 43, 0.17259),
+    (130, 48, -0.60000),
+    (130, 53, 0.18827),
+    (150, -2, -0.36296),
+    (150, 3, 0.60000),
+    (150, 8, -0.48490),
+    (150, 13, -0.37007),
+    (150, 18, 0.13668),
+    (150, 23, -0.60000),
+    (150, 28, -0.09295),
+    (150, 38, 0.11992),
+    (150, 43, -0.19830),
+    (150, 48, 0.60000),
+    (150, 53, -0.16643),
+    (170, 3, -0.60000),
+    (170, 8, 0.10060),
+    (170, 13, 0.17271),
+    (170, 18, -0.60000),
+    (170, 23, 0.51893),
+    (170, 43, 0.16381),
+    (170, 48, -0.39641),
+    (170, 53, 0.10075),
+    (190, 3, -0.42983),
+    (190, 8, -0.07191),
+    (190, 13, 0.21682),
+    (190, 18, -0.60000),
+    (190, 28, -0.13054),
+    (190, 33, 0.14867),
+    (190, 43, 0.00505),
+    (190, 48, 0.29773),
+    (190, 53, -0.08287),
+    (210, 3, -0.07531),
+    (210, 8, -0.11849),
+    (210, 13, -0.32834),
+    (210, 18, 0.00387),
+    (210, 23, 0.60000),
+    (210, 28, -0.39321),
+    (210, 33, 0.06169),
+    (210, 38, 0.13146),
+    (210, 43, -0.15812),
+    (210, 48, -0.12406),
+    (210, 53, 0.09403),
+    (230, 3, 0.15880),
+    (230, 8, -0.55040),
+    (230, 13, 0.60000),
+    (230, 18, -0.54073),
+    (230, 23, -0.60000),
+    (230, 28, 0.18863),
+    (230, 33, 0.47479),
+    (230, 38, -0.57581),
+    (230, 43, 0.60000),
+    (230, 48, -0.17052),
+    (250, 3, -0.29755),
+    (250, 8, -0.46839),
+    (250, 13, 0.04290),
+    (250, 18, -0.53192),
+    (250, 23, 0.60000),
+    (250, 28, 0.20551),
+    (250, 33, -0.60000),
+    (250, 38, 0.43906),
+    (250, 43, -0.34983),
+    (270, 3, -0.14832),
+    (270, 8, 0.24778),
+    (270, 13, 0.28657),
+    (270, 18, 0.01089),
+    (270, 23, 0.22508),
+    (270, 28, -0.60000),
+    (270, 33, 0.37897),
+    (290, 3, 0.21285),
+    (290, 8, -0.60000),
+    (290, 13, 0.30037),
+    (290, 18, -0.60000),
+    (310, 3, 0.31941),
+    (310, 8, -0.60000),
+    (310, 13, 0.07398),
+)
+_JD_2025_01_01 = 2460676.5
+_SUB = (60, 210, 360, 510, 660, 810)
+
+
+def _sun(jd):
+    n = jd - 2451545.0
+    L = math.radians((280.460 + 0.9856474 * n) % 360)
+    g = math.radians((357.528 + 0.9856003 * n) % 360)
+    lam = L + math.radians(1.915) * math.sin(g) + math.radians(0.020) * math.sin(2 * g)
+    eps = math.radians(23.439 - 0.0000004 * n)
+    dec = math.asin(math.sin(eps) * math.sin(lam))
+    ra = math.atan2(math.cos(eps) * math.sin(lam), math.cos(lam))
+    gmst = (18.697374558 + 24.06570982441908 * n) % 24
+    ha = math.radians((gmst * 15 + _LON) % 360) - ra
+    la = math.radians(_LAT)
+    el = math.asin(math.sin(la) * math.sin(dec) + math.cos(la) * math.cos(dec) * math.cos(ha))
+    az = math.atan2(
+        -math.sin(ha) * math.cos(dec),
+        math.cos(la) * math.sin(dec) - math.sin(la) * math.cos(dec) * math.cos(ha),
+    )
+    return math.degrees(el), math.degrees(az) % 360
+
+
+def _power(el, az):
+    if el <= 0:
+        return 0.0
+    e = math.radians(max(el, 0.01))
+    a = math.radians(az)
+    am = 1 / (math.sin(e) + 0.50572 * (el + 6.07995) ** -1.6364)
+    dni = _A * math.exp(-_K * am)
+    t, pz = math.radians(_TILT), math.radians(_PAZ)
+    cosi = math.sin(e) * math.cos(t) + math.cos(e) * math.sin(t) * math.cos(a - pz)
+    base = dni * max(cosi, 0.0) + _C * dni * (1 + math.cos(t)) / 2 * math.sqrt(math.sin(e))
+    corr = 1.0
+    for ca, ce, w in _RBF:
+        corr += w * math.exp(-0.5 * (((az - ca) / _SA) ** 2 + ((el - ce) / _SE) ** 2))
+    return max(base * corr, 0.0)
+
+
+def pmax(day_in_year):
+    d = int(day_in_year)
+    if not 1 <= d <= 366:
+        raise ValueError("day_in_year must be in 1..366")
+    out = []
+    for q in range(96):
+        tot = 0.0
+        for s in _SUB:
+            el, az = _sun(_JD_2025_01_01 + (d - 1) + (q * 900 + s) / 86400.0)
+            tot += _power(el, az)
+        out.append(tot / len(_SUB))
+    return out
+
+
+class ShadowBatteryMPC(hass.Hass):
+    def initialize(self):
+        self._pmax_cache = {}
+        self.learner = LoadLearner(os.path.join(os.path.dirname(os.path.abspath(__file__)), "load_learner.json"))
+        self.run_in(self.run_step, 5)
+        for minute in (0, 15, 30, 45):
+            self.run_hourly(self.run_step, f"00:{minute:02d}:00")
+
+    def floor_15min(self, dt: datetime) -> datetime:
+        return dt.replace(minute=(dt.minute // 15) * 15, second=0, microsecond=0)
+
+    def read_float(self, entity_id: str, default: float, attribute: str = None) -> float:
+        val = self.get_state(entity_id, attribute=attribute)
+        return float(val) if val not in (None, "unknown", "unavailable") else default
+
+    def read_kwh(self, entity_id: str) -> float:
+        val = self.get_state(entity_id)
+        if val in (None, "unknown", "unavailable"):
+            raise ValueError(f"{entity_id} unavailable")
+        v = float(val)
+        unit = self.get_state(entity_id, attribute="unit_of_measurement")
+        if unit == "Wh":
+            v /= 1000.0
+        elif unit == "MWh":
+            v *= 1000.0
+        return v
+
+    def read_setpoints(self) -> dict:
+        return {
+            name: self.read_float(cfg["setpoint_entity"], float("nan"))
+            for name, cfg in ANNEX_GROUPS.items()
+        }
+
+    def learn_sample(self, temp_c: float, setpoints: dict):
+        try:
+            counters = {
+                "imp": self.read_kwh(ENT_IMPORT), "exp": self.read_kwh(ENT_EXPORT),
+                "pv": self.read_kwh(ENT_PV), "chg": self.read_kwh(ENT_BAT_CHG),
+                "dis": self.read_kwh(ENT_BAT_DIS), "hp": self.read_kwh(ENT_HP),
+            }
+            for name, cfg in ANNEX_GROUPS.items():
+                if cfg["energy_entity"]:
+                    counters["g_" + name] = self.read_kwh(cfg["energy_entity"])
+            if any(math.isnan(v) for v in setpoints.values()):
+                raise ValueError("Annex setpoint unavailable")
+        except Exception as exc:
+            self.log(f"Load learner: inputs unavailable ({exc})", level="WARNING")
+            self.learner.last = None  # do not bridge across an outage
+            return
+        self.learner.add_sample(time.time(), counters, temp_c, datetime.now(LOCAL_TZ), setpoints)
+
+    def fetch_smhi_hourly(self, fallback_cloud_factor: float) -> dict:
+        """Return {(year, month, day, hour_utc): {'cloud_factor': float, 'temp_c': float}}."""
+        hourly = {}
+        try:
+            resp = self.call_service(
+                "weather/get_forecasts",
+                entity_id=WEATHER_ENTITY,
+                type="hourly",
+            )
+            forecast_list = (
+                resp.get("result", {})
+                .get("response", {})
+                .get(WEATHER_ENTITY, {})
+                .get("forecast", [])
+            )
+            for item in forecast_list:
+                dt_str = item.get("datetime")
+                if dt_str is None:
+                    continue
+                dt = datetime.fromisoformat(dt_str)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                dt_utc = dt.astimezone(timezone.utc)
+
+                cov = item.get("cloud_coverage")
+                if cov is not None:
+                    cov_frac = max(0.0, min(1.0, float(cov) / 100.0))
+                    cloud_factor = (1.0 - 0.75 * (cov_frac ** 1.3)) * fallback_cloud_factor
+                else:
+                    cloud_factor = fallback_cloud_factor
+
+                temp_c = float(item["temperature"]) if item.get("temperature") is not None else None
+                hourly[(dt_utc.year, dt_utc.month, dt_utc.day, dt_utc.hour)] = {
+                    "cloud_factor": cloud_factor,
+                    "temp_c": temp_c,
+                }
+        except Exception as exc:
+            self.log(f"SMHI forecast fetch failed, using fallback values: {exc}", level="WARNING")
+        return hourly
+
+    def get_solar_kw(self, dt_utc: datetime, smhi_hourly: dict, fallback_factor: float) -> float:
+        doy = dt_utc.timetuple().tm_yday
+        if doy not in self._pmax_cache:
+            if len(self._pmax_cache) > 3:
+                self._pmax_cache.clear()
+            self._pmax_cache[doy] = pmax(doy)
+        utc_slot = dt_utc.hour * 4 + (dt_utc.minute // 15)
+        entry = smhi_hourly.get((dt_utc.year, dt_utc.month, dt_utc.day, dt_utc.hour))
+        factor = entry["cloud_factor"] if entry is not None else fallback_factor
+        return (self._pmax_cache[doy][utc_slot] / 1000.0) * factor
+
+    def solve_lp(self, e0: float, buy_prices: list, sell_prices: list, net_loads_kw: list, cycle_cost: float):
+        n = len(buy_prices)
+        e0 = max(E_MIN, min(E_MAX, e0))
+
+        # Decision variables per slot t:
+        # [0..n-1]     P_imp(t): grid import (kW)
+        # [n..2n-1]    P_exp(t): grid export (kW)
+        # [2n..3n-1]   P_chg(t): battery charge (kW)
+        # [3n..4n-1]   P_dis(t): battery discharge (kW)
+        # Terminal energy E_end = e0 + sum(DT * (ETA_CHG * P_chg - P_dis / ETA_DIS));
+        # subtracting v_term * E_end values leftover stored energy at horizon end.
+        v_term = terminal_energy_value(buy_prices)
+        half_cycle = 0.5 * cycle_cost
+        c = np.zeros(4 * n)
+        for t in range(n):
+            c[t] = buy_prices[t] * DT
+            c[n + t] = -sell_prices[t] * DT
+            c[2 * n + t] = (half_cycle - v_term * ETA_CHG) * DT
+            c[3 * n + t] = (half_cycle + v_term / ETA_DIS) * DT
+
+        # Power balance: P_imp(t) - P_exp(t) - P_chg(t) + P_dis(t) = load(t) - solar(t)
+        A_eq = np.zeros((n, 4 * n))
+        b_eq = np.array(net_loads_kw, dtype=float)
+        for t in range(n):
+            A_eq[t, t] = 1.0
+            A_eq[t, n + t] = -1.0
+            A_eq[t, 2 * n + t] = -1.0
+            A_eq[t, 3 * n + t] = 1.0
+
+        # SOC bounds: E_MIN <= e0 + sum(DT * (ETA_CHG * P_chg - P_dis / ETA_DIS)) <= E_MAX
+        A_ub = np.zeros((2 * n, 4 * n))
+        b_ub = np.zeros(2 * n)
+        for t in range(1, n + 1):
+            for k in range(t):
+                A_ub[t - 1, 2 * n + k] = DT * ETA_CHG
+                A_ub[t - 1, 3 * n + k] = -DT / ETA_DIS
+                A_ub[n + t - 1, 2 * n + k] = -DT * ETA_CHG
+                A_ub[n + t - 1, 3 * n + k] = DT / ETA_DIS
+            b_ub[t - 1] = E_MAX - e0
+            b_ub[n + t - 1] = -(E_MIN - e0)
+
+        bounds = (
+            [(0.0, max(P_IMP_MAX_KW, net_loads_kw[t])) for t in range(n)]
+            + [(0.0, P_EXP_MAX_KW)] * n
+            + [(0.0, P_CHG_MAX_KW)] * n
+            + [(0.0, P_DIS_MAX_KW)] * n
+        )
+        res = linprog(c, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
+        if not res.success:
+            raise RuntimeError(f"LP solver failed: {res.message}")
+
+        p_exp = res.x[n:2 * n]
+        p_chg = res.x[2 * n:3 * n]
+        p_dis = res.x[3 * n:4 * n]
+
+        e_traj = [e0]
+        for t in range(n):
+            e_next = e_traj[-1] + DT * (ETA_CHG * p_chg[t] - p_dis[t] / ETA_DIS)
+            e_traj.append(max(E_MIN, min(E_MAX, e_next)))
+
+        soc_traj = [round((e / BAT_CAPACITY_KWH) * 100.0, 1) for e in e_traj]
+        return p_exp, p_chg, p_dis, soc_traj
+
+    def derive_band(self, current_soc: float, p_exp, p_chg, p_dis, soc_traj: list, times: list):
+        soc_max = 100
+        if p_chg[0] > 0.05:
+            action = "Charge"
+            peak = soc_traj[0]
+            for t in range(len(p_chg)):
+                if p_chg[t] > 0.05:
+                    peak = max(peak, soc_traj[t + 1])
+                else:
+                    break
+            soc_min = int(math.ceil(peak))
+        elif p_exp[0] > 0.05:
+            action = "Export"
+            trough = soc_traj[0]
+            for t in range(len(p_exp)):
+                if p_exp[t] > 0.05:
+                    trough = min(trough, soc_traj[t + 1])
+                else:
+                    break
+            soc_min = max(int(SOC_FLOOR_PCT), int(math.floor(trough)))
+        elif p_dis[0] > 0.05:
+            action = "Discharge"
+            trough = soc_traj[0]
+            for t in range(len(p_dis)):
+                if p_dis[t] > 0.05:
+                    trough = min(trough, soc_traj[t + 1])
+                else:
+                    break
+            soc_min = max(int(SOC_FLOOR_PCT), int(math.floor(trough)))
+        else:
+            action = "Hold"
+            soc_min = max(int(SOC_FLOOR_PCT), int(round(current_soc)))
+
+        target_soc, target_time = soc_traj[0], times[0]
+        for t in range(1, len(soc_traj)):
+            if soc_traj[t] >= target_soc:
+                target_soc = soc_traj[t]
+                target_time = times[min(t, len(times) - 1)]
+            elif target_soc > soc_traj[0] + 1.0:
+                break
+
+        return action, soc_min, soc_max, target_soc, target_time
+
+    def run_step(self, kwargs):
+        now_utc = datetime.now(timezone.utc)
+        slot_start = self.floor_15min(now_utc)
+
+        real_soc = float(self.get_state("sensor.energi_solis_inverter_solis_battery_soc"))
+        sim_soc = self.read_float("input_number.simulated_soc", real_soc)
+        cycle_cost = self.read_float("input_number.battery_cycle_cost", 0.25)
+        fallback_factor = max(0.0, min(1.0, self.read_float("input_number.solar_cloud_factor", 1.0)))
+        fallback_temp_c = self.read_float(
+            "sensor.current_outdoor_temperature_bt1_30002",
+            self.read_float(WEATHER_ENTITY, 5.0, attribute="temperature"),
+        )
+
+        grid_credit = self.read_float("input_number.grid_credit", 0.0)
+        grid_cost = self.read_float("input_number.grid_cost", 0.0)
+        energiskatt = self.read_float("input_number.energiskatt", 0.0)
+        provider_markup = self.read_float("input_number.electricity_provider_markup", 0.0)
+        current_sales_sensor = self.read_float("sensor.electricity_sales_price_garvarmyrvagen_8", float("nan"))
+
+        smhi_hourly = self.fetch_smhi_hourly(fallback_factor)
+
+        setpoints = self.read_setpoints()
+        self.learn_sample(fallback_temp_c, setpoints)
+        base_profile, residual_beta = self.learner.residual_model()
+        hp_scale = self.learner.hp_scale()
+        annex_k = self.learner.annex_k()
+        live_sp = {g: v for g, v in setpoints.items() if not math.isnan(v)}
+
+        prices_raw = self.get_state("sensor.nordpool_se3_48h_context", attribute="prices") or []
+        future = []
+        last_known_temp = fallback_temp_c
+        for entry in prices_raw:
+            t = datetime.fromisoformat(entry["time"])
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=timezone.utc)
+            t_utc = t.astimezone(timezone.utc)
+            if t_utc >= slot_start:
+                t_local = t_utc.astimezone(LOCAL_TZ)
+                buy_price = float(entry["price"])
+                raw_spot = ((buy_price - energiskatt - grid_cost) / 1.25) - provider_markup
+                sell_price = raw_spot + grid_credit
+                if not future and not math.isnan(current_sales_sensor):
+                    sell_price = current_sales_sensor
+
+                smhi_slot = smhi_hourly.get((t_utc.year, t_utc.month, t_utc.day, t_utc.hour))
+                if smhi_slot is not None and smhi_slot["temp_c"] is not None:
+                    temp_c = smhi_slot["temp_c"]
+                    last_known_temp = temp_c
+                else:
+                    temp_c = last_known_temp
+
+                base_kw = estimate_base_load_kw(
+                    t_local.hour, is_weekend=(t_local.weekday() >= 5), profile=base_profile
+                )
+                solar_kw = self.get_solar_kw(t_utc, smhi_hourly, fallback_factor)
+                future.append({
+                    "time": entry["time"],
+                    "buy": buy_price,
+                    "sell": sell_price,
+                    "temp_c": temp_c,
+                    "day_key": t_local.strftime("%Y-%m-%d"),
+                    "base_kw": base_kw,
+                    "solar_kw": solar_kw,
+                })
+
+        if len(future) < 2:
+            self.log("Insufficient future price slots", level="WARNING")
+            return
+
+        hp_slots = [{"temp_c": f["temp_c"], "price": f["buy"], "day_key": f["day_key"]} for f in future]
+        hp_kw_list = estimate_heating_profile_kw(hp_slots, slot_minutes=15, scale=hp_scale)
+
+        annex_kw_list = [estimate_annex_kw(f["temp_c"], live_sp, annex_k) for f in future]
+        res_heat_kw_list = [estimate_residual_heating_kw(f["temp_c"], residual_beta) for f in future]
+
+        buy_prices = [f["buy"] for f in future]
+        sell_prices = [f["sell"] for f in future]
+        net_loads_kw = [
+            ((f["base_kw"] + hp_kw + ax_kw + rh_kw) * LOAD_SCALE) - f["solar_kw"]
+            for f, hp_kw, ax_kw, rh_kw in zip(future, hp_kw_list, annex_kw_list, res_heat_kw_list)
+        ]
+        times = [f["time"] for f in future]
+
+        p_exp, p_chg, p_dis, soc_traj_real = self.solve_lp(
+            BAT_CAPACITY_KWH * (real_soc / 100.0), buy_prices, sell_prices, net_loads_kw, cycle_cost
+        )
+        action, soc_min, soc_max, target_y, target_x = self.derive_band(
+            real_soc, p_exp, p_chg, p_dis, soc_traj_real, times
+        )
+
+        _, _, _, soc_traj_sim = self.solve_lp(
+            BAT_CAPACITY_KWH * (sim_soc / 100.0), buy_prices, sell_prices, net_loads_kw, cycle_cost
+        )
+        next_sim_soc = soc_traj_sim[1]
+        self.call_service(
+            "input_number/set_value",
+            entity_id="input_number.simulated_soc",
+            value=next_sim_soc,
+        )
+
+        total_forecast_solar_kwh = round(sum(f["solar_kw"] * DT for f in future), 2)
+        total_forecast_hp_kwh = round(sum(hp_kw * DT for hp_kw in hp_kw_list), 2)
+
+        # Compact parallel arrays for dashboard plotting (15-min slots)
+        plan_t = [f["time"] for f in future]
+        plan_soc = [round(s, 1) for s in soc_traj_real[:len(future)]]
+        plan_solar = [round(f["solar_kw"], 2) for f in future]
+        plan_load = [round((f["base_kw"] + hp_kw + ax_kw + rh_kw) * LOAD_SCALE, 2)
+                     for f, hp_kw, ax_kw, rh_kw in zip(future, hp_kw_list, annex_kw_list, res_heat_kw_list)]
+
+        self.set_state(
+            "sensor.shadow_battery_plan",
+            state=action,
+            attributes={
+                "friendly_name": "Shadow Battery Plan",
+                "real_soc": real_soc,
+                "simulated_soc": sim_soc,
+                "next_simulated_soc": next_sim_soc,
+                "soc_min": soc_min,
+                "soc_max": soc_max,
+                "export_kw": round(float(p_exp[0]), 2),
+                "forecast_solar_kw": round(future[0]["solar_kw"], 2),
+                "forecast_solar_horizon_kwh": total_forecast_solar_kwh,
+                "forecast_hp_kw": round(hp_kw_list[0], 2),
+                "forecast_base_kw": round(future[0]["base_kw"], 2),
+                "forecast_hp_horizon_kwh": total_forecast_hp_kwh,
+                "hp_scale": round(hp_scale, 3),
+                "forecast_annex_kw": round(annex_kw_list[0], 2),
+                "annex_k": {g: round(v, 3) for g, v in annex_k.items()},
+                "forecast_residual_heat_kw": round(res_heat_kw_list[0], 2),
+                "residual_heat_kw_per_c": round(residual_beta, 4),
+                "learner_samples": len(self.learner.records),
+                "forecast_temp_c": round(future[0]["temp_c"], 1),
+                "smhi_slots_loaded": len(smhi_hourly),
+                "current_buy_price": round(buy_prices[0], 3),
+                "current_sell_price": round(sell_prices[0], 3),
+                "horizon_target_soc": target_y,
+                "horizon_target_time": target_x,
+                "plan_t": plan_t,
+                "plan_soc": plan_soc,
+                "plan_solar": plan_solar,
+                "plan_load": plan_load,
+            },
+        )
+        self.log(
+            f"Shadow MPC: {action} | Load {future[0]['base_kw'] + hp_kw_list[0] + annex_kw_list[0] + res_heat_kw_list[0]:.2f} kW "
+            f"(Base {future[0]['base_kw']:.2f} + HP {hp_kw_list[0]:.2f} + Annex {annex_kw_list[0]:.2f} "
+            f"+ ResHeat {res_heat_kw_list[0]:.2f} @ {future[0]['temp_c']:.1f}C) | "
+            f"Solar {future[0]['solar_kw']:.2f} kW | Buy {buy_prices[0]:.2f} / Sell {sell_prices[0]:.2f} | "
+            f"Sim SOC {sim_soc}% -> {next_sim_soc}% | Band [{soc_min}%, {soc_max}%]"
+        )

@@ -89,3 +89,17 @@ The sniffer filters for Modbus Slave `1`, Function Code `0x04` (Read Input Regis
 - **No signal / empty logs**: Measure all 4 Cat5 twisted pairs with a multimeter in **DC Volts** mode (not AC mode, which picks up capacitive phantom voltage on floating pairs). The live RS485 pair shows `1–5 V DC` bursts; wire the positive probe to `A` and negative probe to `B`.
 - **Garbled bytes (`0xFF`, `0x7F`, `0xDF`) and `parse failed` warnings**: `A` and `B` polarity is inverted. Swap the two wires in terminals `A` and `B` on the A131 (no re-flash required).
 - **Debugging raw UART traffic**: Temporarily add a `uart.debug` block with `dummy_receiver: true` (and comment out `modbus:` / `modbus_monitor:`) to inspect raw RX hex frames. Remove `uart.debug` in production, as logging long frames over Wi-Fi introduces mid-frame delays that split the 177-byte 86-register response.
+
+## Shadow Battery MPC (AppDaemon)
+
+`shadow_battery_mpc.py` is an AppDaemon app that plans battery charge/discharge with an LP over the 48 h Nord Pool prices, a clear-sky PV model (same model as `solare_estimate.py`, inlined) and a load forecast:
+
+- **NIBE heating**: piecewise-linear daily curve vs outdoor temperature plus price-rank weights (fitted with `tools/hp_model/` on Jul-Dec 2026 HA statistics), scaled by a learned `hp_scale`.
+- **Annex heating** (low setpoints): `k * max(0, setpoint - T)` per group, with setpoints read from the `input_number` helpers and `k` learned from `sensor.varmepump_energy`. The floor-heating `k` stays at its prior until an energy sensor is set in `ANNEX_GROUPS`.
+- **Base load**: rolling 14-day mean of (house - NIBE - Annex heating) per hour and weekday/weekend, where house = grid import - export + PV + battery discharge - battery charge. State is kept in `load_learner.json` next to the app (delete it if the record format changes).
+
+| Command | Description |
+| :--- | :--- |
+| `make test-mpc` | Offline unit tests (`tests/`, AppDaemon/numpy/scipy stubbed) |
+| `make check-mpc` | Tests plus byte-compile |
+| `make deploy-mpc` | Run `check-mpc`, then `scp shadow_battery_mpc.py` to `MPC_HOST:MPC_DEST` (default `root@jakob:/app_configs/a0d7b954_appdaemon/apps`) |
