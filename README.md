@@ -134,6 +134,7 @@ Originally built as a passive bus sniffer alongside an Enequi Core controller, t
   - *Pure cycle-wear math (6,000 LFP cycles):* `2,250 / 6,000 ≈ 0.37 SEK/kWh` (cell-module replacement) to `3,370 / 6,000 ≈ 0.56 SEK/kWh` (full system).
   - *Calendar-limited discount:* At `~300–400` cycles/year in Sweden, calendar life (~12–15 yr) is reached before `6,000` cycles, so the true marginal wear of an extra cycle is lower — set to **`0.25 SEK/kWh`** full cycle (enough to filter out noise without missing real spreads), split evenly (`0.5 * cycle_cost` on `P_chg` and `0.5 * cycle_cost` on `P_dis`) so `input_number.battery_cycle_cost` equals the full-cycle hurdle directly.
 - **Terminal SOC value (`terminal_energy_value`):** Values energy remaining at the end of the 48 h horizon at `max(0, median(buy_prices) * ETA_DIS)` so the LP does not dump charge right before 14:00 prices publish or artificially drain at midnight.
+- **14-day LFP top-balance (`BALANCE_INTERVAL_DAYS = 14`):** `SavingsTracker` persists `last_full_ts` (reset whenever `SOC >= 99%`). If 14 days pass without reaching full charge, `pick_balance_slot()` picks the cheapest charging window prior to the best upcoming peak and `solve_lp(..., balance_slot=...)` constrains the LP to reach `100%` SOC and hold it for one 15-minute slot so Dyness passive cell balancing and BMS SOC calibration complete without blind forced charging.
 - **Exact Nord Pool vs. utility tariff math:** `sensor.nordpool_se3_48h_context` excludes `input_number.electricity_provider_markup` (`0.068 SEK/kWh` + 25% VAT = `+0.085 SEK/kWh`). `battery_mpc.py` computes `raw_spot = (np_price - energiskatt - grid_cost) / 1.25`, `buy_price = np_price + provider_markup * 1.25`, and `sell_price = raw_spot + grid_credit` (using `sensor.electricity_sales_price_garvarmyrvagen_8` for slot `0`), matching live utility sensors to 6 decimal places.
 - **Input & solver safeguards:** `safe_fallback()` releases to `Self-Use` on unavailable/out-of-range SOC, stale/missing prices, or any unhandled exception. `LoadLearner` validates JSON records on startup and rejects `NaN`/`Inf`/out-of-range readings; `solve_lp()` bounds both `P_imp` and `P_exp` (`max(P_EXP_MAX_KW, -net_loads_kw[t])`) so high PV surplus on a full battery cannot make the LP infeasible.
 
@@ -186,9 +187,7 @@ battery_mpc:
   class: BatteryMPC
 ```
 
-### Planned Jan 2027 Battery Expansion (`11.52 → 19 kWh`)
 
-When the two additional Dyness modules are installed, update `BAT_CAPACITY_KWH` in [`battery_mpc.py`](battery_mpc.py) from `11.52` to the new usable/nominal capacity (`19.0` or `19.2`) and redeploy via `make deploy-mpc`.
 
 ---
 

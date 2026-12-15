@@ -272,6 +272,31 @@ class Savings(unittest.TestCase):
         self.assertEqual(st.today_sek, 0.0)
         self.assertGreater(st.total_sek, 0.0)
 
+    def test_savings_tracks_days_since_full_and_resets_at_99(self):
+        path = os.path.join(tempfile.mkdtemp(), "s.json")
+        st = m.SavingsTracker(path)
+        t0 = datetime.datetime(2026, 12, 1, 12, 0, tzinfo=TZ)
+        st.update(t0.timestamp(), 50.0, 2.0, 1.0, 0.0, 0.0, t0)
+        self.assertAlmostEqual(st.days_since_full(t0.timestamp()), 0.0, places=6)
+        t15 = t0 + datetime.timedelta(days=15)
+        st.update(t15.timestamp(), 50.0, 2.0, 1.0, 0.0, 0.0, t15)
+        self.assertGreaterEqual(st.days_since_full(t15.timestamp()), m.BALANCE_INTERVAL_DAYS)
+        self.assertGreaterEqual(m.SavingsTracker(path).days_since_full(t15.timestamp()), m.BALANCE_INTERVAL_DAYS)
+        t_full = t15 + datetime.timedelta(minutes=15)
+        st.update(t_full.timestamp(), 99.0, 2.0, 1.0, 0.0, 0.0, t_full)
+        self.assertAlmostEqual(st.days_since_full(t_full.timestamp()), 0.0, places=6)
+
+    def test_pick_balance_slot_prefers_cheap_window_before_peak(self):
+        # 8 slots afternoon peak (3.50), 12 slots cheap night (1.50), 8 slots morning peak (4.00)
+        prices = [3.50] * 8 + [1.50] * 12 + [4.00] * 8
+        loads = [2.0] * len(prices)
+        slot = m.pick_balance_slot(m.E_MIN, prices, loads)
+        self.assertIsNotNone(slot)
+        self.assertGreaterEqual(slot, 8)
+        self.assertLess(slot, 20)
+        # Unreachable on a 2-slot horizon from E_MIN
+        self.assertIsNone(m.pick_balance_slot(m.E_MIN, [1.5, 2.0], [2.0, 2.0]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,6 +31,8 @@ MAX_SLOT_STALENESS_S = 1800
 BAT_CAPACITY_KWH = 11.52
 SOC_FLOOR_PCT = 11.0
 SOC_CEIL_PCT = 100.0
+BALANCE_INTERVAL_DAYS = 14.0
+BALANCE_FULL_SOC_PCT = 99.0
 E_MIN = BAT_CAPACITY_KWH * (SOC_FLOOR_PCT / 100.0)
 E_MAX = BAT_CAPACITY_KWH * (SOC_CEIL_PCT / 100.0)
 P_CHG_MAX_KW = 9.0
@@ -234,6 +236,40 @@ def map_action_to_solis(action: str, p_chg_kw: float, p_dis_kw: float, soc_min: 
     if action == "Hold":
         return "Hold", 0, int(soc_min), int(soc_max)
     return "Self-Use", 0, int(SOC_FLOOR_PCT), int(SOC_CEIL_PCT)
+
+
+def pick_balance_slot(e0: float, buy_prices: list, net_loads_kw: list):
+    """Pick the cheapest-to-charge slot index before the best peak to reach 100% SOC."""
+    n = len(buy_prices)
+    if n < 2:
+        return None
+    e_cur = max(E_MIN, min(E_MAX, e0))
+    e_need = max(0.0, E_MAX - e_cur)
+    if e_need <= 1e-4:
+        return 0
+    e_reach = e_cur
+    t_earliest = None
+    for t in range(n):
+        max_chg_t = min(P_CHG_MAX_KW, max(0.0, P_IMP_MAX_KW - net_loads_kw[t]))
+        e_reach = min(E_MAX, e_reach + DT * ETA_CHG * max_chg_t)
+        if e_reach >= E_MAX - 1e-4:
+            t_earliest = t
+            break
+    if t_earliest is None:
+        return None
+    k_slots = max(1, int(math.ceil(e_need / (DT * ETA_CHG * P_CHG_MAX_KW))))
+    v_term_price = terminal_energy_value(buy_prices) / ETA_DIS
+    best_slot = t_earliest
+    best_score = -float("inf")
+    for t in range(t_earliest, n):
+        cheapest_k = sorted(buy_prices[:t + 1])[:k_slots]
+        avg_chg = sum(cheapest_k) / len(cheapest_k)
+        best_after = max(buy_prices[t + 1:]) if t + 1 < n else v_term_price
+        score = best_after - avg_chg
+        if score > best_score:
+            best_score = score
+            best_slot = t
+    return best_slot
 
 
 class LoadLearner:
@@ -443,6 +479,7 @@ class SavingsTracker:
         self.stored_kwh = 0.0
         self.cost_basis_sek = 0.0
         self.discharged_kwh = 0.0
+        self.last_full_ts = None
         self.last = None
         try:
             with open(path) as fh:
@@ -457,6 +494,9 @@ class SavingsTracker:
                 self.today_key = data["today_key"]
             if isinstance(data.get("month_key"), str):
                 self.month_key = data["month_key"]
+            lf = data.get("last_full_ts")
+            if not isinstance(lf, bool) and isinstance(lf, (int, float)) and math.isfinite(lf):
+                self.last_full_ts = float(lf)
             last = data.get("last")
             req = ("ts", "soc", "buy", "sell", "imp", "exp")
             if isinstance(last, dict) and all(
@@ -482,6 +522,7 @@ class SavingsTracker:
                     "stored_kwh": self.stored_kwh,
                     "cost_basis_sek": self.cost_basis_sek,
                     "discharged_kwh": self.discharged_kwh,
+                    "last_full_ts": self.last_full_ts,
                     "last": self.last,
                 }, fh)
             os.replace(tmp, self.path)
@@ -507,6 +548,9 @@ class SavingsTracker:
 
         sample = {"ts": float(ts), "soc": float(soc_pct), "buy": float(buy_price),
                   "sell": float(sell_price), "imp": float(imp_kwh), "exp": float(exp_kwh)}
+
+        if self.last_full_ts is None or soc_pct >= BALANCE_FULL_SOC_PCT:
+            self.last_full_ts = float(ts)
 
         if self.last is None:
             self.stored_kwh = max(0.0, (soc_pct - SOC_FLOOR_PCT) / 100.0 * BAT_CAPACITY_KWH)
@@ -553,6 +597,11 @@ class SavingsTracker:
 
         self._save()
         return delta_sek
+
+    def days_since_full(self, ts: float) -> float:
+        if self.last_full_ts is None:
+            return 0.0
+        return max(0.0, (ts - self.last_full_ts) / 86400.0)
 
 
 # --- Clear-sky maximum PV output model (Uddevalla) ---
@@ -856,7 +905,8 @@ class BatteryMPC(hass.Hass):
         factor = entry["cloud_factor"] if entry is not None else fallback_factor
         return (self._pmax_cache[doy][utc_slot] / 1000.0) * factor
 
-    def solve_lp(self, e0: float, buy_prices: list, sell_prices: list, net_loads_kw: list, cycle_cost: float):
+    def solve_lp(self, e0: float, buy_prices: list, sell_prices: list, net_loads_kw: list, cycle_cost: float,
+                 balance_slot=None):
         n = len(buy_prices)
         if n < 2 or len(sell_prices) != n or len(net_loads_kw) != n:
             raise ValueError(f"Invalid LP horizon length: {n}")
@@ -906,6 +956,11 @@ class BatteryMPC(hass.Hass):
                 A_ub[n + t - 1, 3 * n + k] = DT / ETA_DIS
             b_ub[t - 1] = E_MAX - e0
             b_ub[n + t - 1] = -(E_MIN - e0)
+
+        if balance_slot is not None and 0 <= balance_slot < n:
+            b_ub[n + balance_slot] = -(E_MAX - 1e-4 - e0)
+            if balance_slot + 1 < n:
+                b_ub[n + balance_slot + 1] = -(E_MAX - 1e-4 - e0)
 
         bounds = (
             [(0.0, max(P_IMP_MAX_KW, net_loads_kw[t])) for t in range(n)]
@@ -1128,26 +1183,14 @@ class BatteryMPC(hass.Hass):
         ]
         times = [f["time"] for f in future]
 
-        p_exp, p_chg, p_dis, soc_traj_real = self.solve_lp(
-            BAT_CAPACITY_KWH * (real_soc / 100.0), buy_prices, sell_prices, net_loads_kw, cycle_cost
-        )
-        action, soc_min, soc_max, target_y, target_x = self.derive_band(
-            real_soc, p_exp, p_chg, p_dis, soc_traj_real, times
-        )
-        esp_cmd, target_power_w, esp_soc_min, esp_soc_max = map_action_to_solis(
-            action, float(p_chg[0]), float(p_dis[0] + p_exp[0]), soc_min, soc_max
-        )
-        self.dispatch_to_solis(
-            esp_cmd, target_power_w, esp_soc_min, esp_soc_max, zero_export=(sell_prices[0] < 0.0)
-        )
-
+        now_ts = time.time()
         try:
             imp_kwh = self.read_kwh(ENT_IMPORT)
             exp_kwh = self.read_kwh(ENT_EXPORT)
         except ValueError:
             imp_kwh = exp_kwh = float("nan")
         self.savings.update(
-            time.time(), real_soc, buy_prices[0], sell_prices[0], imp_kwh, exp_kwh, datetime.now(LOCAL_TZ)
+            now_ts, real_soc, buy_prices[0], sell_prices[0], imp_kwh, exp_kwh, datetime.now(LOCAL_TZ)
         )
         self.set_state(
             ENT_SAVINGS,
@@ -1164,6 +1207,32 @@ class BatteryMPC(hass.Hass):
                 "cost_basis_sek": f"{self.savings.cost_basis_sek:.2f}",
                 "discharged_kwh": f"{self.savings.discharged_kwh:.2f}",
             },
+        )
+
+        e0 = BAT_CAPACITY_KWH * (real_soc / 100.0)
+        days_since_full = self.savings.days_since_full(now_ts)
+        balance_due = days_since_full >= BALANCE_INTERVAL_DAYS
+        balance_slot = pick_balance_slot(e0, buy_prices, net_loads_kw) if balance_due else None
+
+        try:
+            p_exp, p_chg, p_dis, soc_traj_real = self.solve_lp(
+                e0, buy_prices, sell_prices, net_loads_kw, cycle_cost, balance_slot=balance_slot
+            )
+        except RuntimeError as exc:
+            if balance_slot is None:
+                raise
+            self.log(f"Top-balance LP constraint skipped ({exc}), retrying unconstrained", level="WARNING")
+            p_exp, p_chg, p_dis, soc_traj_real = self.solve_lp(
+                e0, buy_prices, sell_prices, net_loads_kw, cycle_cost, balance_slot=None
+            )
+        action, soc_min, soc_max, target_y, target_x = self.derive_band(
+            real_soc, p_exp, p_chg, p_dis, soc_traj_real, times
+        )
+        esp_cmd, target_power_w, esp_soc_min, esp_soc_max = map_action_to_solis(
+            action, float(p_chg[0]), float(p_dis[0] + p_exp[0]), soc_min, soc_max
+        )
+        self.dispatch_to_solis(
+            esp_cmd, target_power_w, esp_soc_min, esp_soc_max, zero_export=(sell_prices[0] < 0.0)
         )
 
         total_forecast_solar_kwh = round(sum(f["solar_kw"] * DT for f in future), 2)
@@ -1209,6 +1278,8 @@ class BatteryMPC(hass.Hass):
                 "current_sell_price": round(sell_prices[0], 3),
                 "horizon_target_soc": target_y,
                 "horizon_target_time": target_x,
+                "days_since_full_charge": f"{days_since_full:.1f}",
+                "balance_due": balance_due,
                 "plan_t": plan_t,
                 "plan_soc": plan_soc,
                 "plan_solar": plan_solar,
