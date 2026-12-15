@@ -5,8 +5,8 @@ PYTHON ?= python3
 ESPHOME := $(VENV)/bin/python -m esphome
 DEVICE ?= OTA
 
-# Shadow battery MPC (AppDaemon app on Home Assistant)
-MPC_APP ?= shadow_battery_mpc.py
+# Battery MPC (AppDaemon app on Home Assistant)
+MPC_APP ?= battery_mpc.py
 MPC_HOST ?= root@jakob
 MPC_DEST ?= /app_configs/a0d7b954_appdaemon/apps
 

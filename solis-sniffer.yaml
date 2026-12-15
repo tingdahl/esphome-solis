@@ -11,6 +11,7 @@ esp32:
       sram1_as_iram: true
 
 api:
+  id: api_server
   encryption:
     key: !secret api_encryption_key
 
@@ -74,6 +75,7 @@ sensor:
 
   - platform: modbus_controller
     modbus_controller_id: solis
+    id: bat_soc
     name: "Solis Battery SOC"
     address: 33139
     register_type: read
@@ -98,6 +100,7 @@ sensor:
 
   - platform: modbus_controller
     modbus_controller_id: solis
+    id: inv_active_power
     name: "Solis Inverter Active Power"
     address: 33151
     register_type: read
@@ -330,3 +333,375 @@ sensor:
       - or:
           - delta: 0.5
           - throttle: 300s
+
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    name: "Solis EPM Switch"
+    address: 43073
+    register_type: holding
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    id: export_power_limit
+    name: "Solis Export Power Limit"
+    address: 43074
+    register_type: holding
+    value_type: U_WORD
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - multiply: 100
+      - or:
+          - delta: 0.5
+          - throttle: 300s
+
+  # --- Dry-run / Active MPC Control Diagnostics ---
+  - platform: template
+    id: mpc_planned_mode
+    name: "Solis MPC Planned Mode"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: template
+    id: mpc_planned_power
+    name: "Solis MPC Planned Power"
+    unit_of_measurement: "W"
+    device_class: power
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: never
+
+globals:
+  - id: mpc_cmd_power_w
+    type: float
+    restore_value: no
+    initial_value: '0.0'
+  - id: mpc_last_written_mode
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: mpc_last_written_power_w
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: mpc_last_write_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: mpc_last_ha_cmd_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: mpc_soc_latched
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: mpc_export_ticks
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: mpc_zero_export_written
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+binary_sensor:
+  - platform: template
+    id: mpc_zero_export_triggered
+    name: "Solis MPC Zero Export Triggered"
+    entity_category: diagnostic
+
+button:
+  - platform: template
+    id: mpc_heartbeat
+    name: "Solis MPC Heartbeat"
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(mpc_last_ha_cmd_ms) = millis();
+
+switch:
+  - platform: template
+    id: mpc_control_enabled
+    name: "Solis MPC Control Enabled"
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: |-
+          id(mpc_last_ha_cmd_ms) = millis();
+          id(mpc_soc_latched) = false;
+    turn_off_action:
+      - lambda: |-
+          id(mpc_cmd_power_w) = 0.0f;
+          id(mpc_soc_latched) = false;
+          id(mpc_last_written_mode) = 0;
+          id(mpc_last_written_power_w) = 0;
+          id(mpc_last_write_ms) = millis();
+          id(solis)->queue_command(
+            esphome::modbus_controller::ModbusCommandItem::create_write_single_command(id(solis), 43136, 0)
+          );
+          id(solis)->queue_command(
+            esphome::modbus_controller::ModbusCommandItem::create_write_single_command(id(solis), 43135, 0)
+          );
+          if (id(mpc_zero_export_written)) {
+            id(solis)->queue_command(
+              esphome::modbus_controller::ModbusCommandItem::create_write_single_command(id(solis), 43074, 110)
+            );
+            id(mpc_zero_export_written) = false;
+          }
+
+  - platform: template
+    id: mpc_zero_export_request
+    name: "Solis MPC Zero Export Request"
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+select:
+  - platform: template
+    id: mpc_command
+    name: "Solis MPC Command"
+    optimistic: true
+    restore_value: false
+    initial_option: "Self-Use"
+    options:
+      - "Self-Use"
+      - "Hold"
+      - "Charge"
+      - "Discharge"
+    on_value:
+      - lambda: |-
+          id(mpc_last_ha_cmd_ms) = millis();
+          id(mpc_soc_latched) = false;
+
+number:
+  - platform: template
+    id: mpc_target_power
+    name: "Solis MPC Target Power"
+    optimistic: true
+    restore_value: false
+    initial_value: 0
+    min_value: 0
+    max_value: 9000
+    step: 100
+    unit_of_measurement: "W"
+    mode: box
+    on_value:
+      - lambda: |-
+          id(mpc_last_ha_cmd_ms) = millis();
+          id(mpc_soc_latched) = false;
+
+  - platform: template
+    id: mpc_soc_min
+    name: "Solis MPC SOC Min"
+    optimistic: true
+    restore_value: false
+    initial_value: 11
+    min_value: 10
+    max_value: 100
+    step: 1
+    unit_of_measurement: "%"
+    mode: box
+    on_value:
+      - lambda: |-
+          id(mpc_last_ha_cmd_ms) = millis();
+          id(mpc_soc_latched) = false;
+
+  - platform: template
+    id: mpc_soc_max
+    name: "Solis MPC SOC Max"
+    optimistic: true
+    restore_value: false
+    initial_value: 100
+    min_value: 10
+    max_value: 100
+    step: 1
+    unit_of_measurement: "%"
+    mode: box
+    on_value:
+      - lambda: |-
+          id(mpc_last_ha_cmd_ms) = millis();
+          id(mpc_soc_latched) = false;
+
+  - platform: template
+    id: mpc_phase_limit_a
+    name: "Solis MPC Phase Current Limit"
+    optimistic: true
+    restore_value: true
+    initial_value: 19.0
+    min_value: 10.0
+    max_value: 20.0
+    step: 0.5
+    unit_of_measurement: "A"
+    mode: box
+    entity_category: config
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          const float PHASE_V = 230.0f;
+          const float DEADBAND_W = 180.0f;
+          const float RAMP_UP_W = 600.0f;
+          const int MIN_WRITE_DELTA_W = 150;
+          const uint32_t KEEPALIVE_MS = 180000;
+          const uint32_t HA_WATCHDOG_MS = 1200000;
+          const uint16_t NORMAL_EXPORT_LIMIT_100W = 110;  // 11,000 W (43074 is 100 W/unit)
+
+          uint32_t now = millis();
+          bool ha_stale = !id(api_server).is_connected() || (now - id(mpc_last_ha_cmd_ms) > HA_WATCHDOG_MS);
+
+          int req_mode = 0;
+          float req_power_w = 0.0f;
+          auto cmd = id(mpc_command).current_option();
+          float soc = id(bat_soc).state;
+          float soc_min = id(mpc_soc_min).state;
+          float soc_max = id(mpc_soc_max).state;
+
+          if (id(mpc_control_enabled).state && ha_stale) {
+            req_mode = 0;
+            id(mpc_cmd_power_w) = 0.0f;
+            id(mpc_soc_latched) = false;
+            req_power_w = 0.0f;
+            if (id(mpc_zero_export_written)) {
+              id(solis)->queue_command(
+                esphome::modbus_controller::ModbusCommandItem::create_write_single_command(id(solis), 43074, NORMAL_EXPORT_LIMIT_100W)
+              );
+              id(mpc_zero_export_written) = false;
+            }
+          } else if (cmd == "Charge") {
+            req_mode = 1;
+            if (std::isnan(soc) || id(mpc_soc_latched) || soc >= soc_max) {
+              if (!std::isnan(soc) && soc >= soc_max) {
+                id(mpc_soc_latched) = true;
+              }
+              id(mpc_cmd_power_w) = 0.0f;
+              req_power_w = 0.0f;
+            } else if (std::isnan(id(meter_l1).state) || std::isnan(id(meter_l2).state) ||
+                std::isnan(id(meter_l3).state) || std::isnan(id(inv_active_power).state)) {
+              id(mpc_cmd_power_w) = 0.0f;
+              req_power_w = 0.0f;
+            } else {
+              float limit_w = id(mpc_phase_limit_a).state * PHASE_V;
+              float max_phase_w = std::max(id(meter_l1).state, std::max(id(meter_l2).state, id(meter_l3).state));
+              float p_chg_actual = std::max(0.0f, -id(inv_active_power).state);
+              float target_w = std::max(0.0f, std::min(9000.0f, id(mpc_target_power).state));
+
+              if (max_phase_w > limit_w) {
+                float p_safe = std::max(0.0f, p_chg_actual + 3.0f * (limit_w - max_phase_w));
+                id(mpc_cmd_power_w) = std::min(target_w, p_safe);
+              } else if (max_phase_w < limit_w - DEADBAND_W) {
+                float desired = std::min(target_w, std::max(0.0f, p_chg_actual + 3.0f * (limit_w - max_phase_w)));
+                if (desired > id(mpc_cmd_power_w)) {
+                  id(mpc_cmd_power_w) = std::min(desired, id(mpc_cmd_power_w) + RAMP_UP_W);
+                } else {
+                  id(mpc_cmd_power_w) = desired;
+                }
+              } else {
+                id(mpc_cmd_power_w) = std::min(id(mpc_cmd_power_w), target_w);
+              }
+              req_power_w = id(mpc_cmd_power_w);
+            }
+          } else if (cmd == "Hold") {
+            req_mode = 1;
+            id(mpc_cmd_power_w) = 0.0f;
+            req_power_w = 0.0f;
+          } else if (cmd == "Discharge") {
+            if (std::isnan(soc) || id(mpc_soc_latched) || soc <= soc_min) {
+              if (!std::isnan(soc) && soc <= soc_min) {
+                id(mpc_soc_latched) = true;
+              }
+              req_mode = 1;
+              id(mpc_cmd_power_w) = 0.0f;
+              req_power_w = 0.0f;
+            } else {
+              req_mode = 2;
+              id(mpc_cmd_power_w) = std::max(0.0f, std::min(8000.0f, id(mpc_target_power).state));
+              req_power_w = id(mpc_cmd_power_w);
+            }
+          } else {
+            if (!std::isnan(soc) && soc_min > 11.0f && (id(mpc_soc_latched) || soc <= soc_min)) {
+              id(mpc_soc_latched) = true;
+              req_mode = 1;
+            } else {
+              req_mode = 0;
+            }
+            id(mpc_cmd_power_w) = 0.0f;
+            req_power_w = 0.0f;
+          }
+
+          int req_power_10w = ((int) std::round(req_power_w / 10.0f)) * 10;
+
+          if (std::isnan(id(mpc_planned_mode).state) || (int) id(mpc_planned_mode).state != req_mode) {
+            id(mpc_planned_mode).publish_state((float) req_mode);
+          }
+          if (std::isnan(id(mpc_planned_power).state) || (int) id(mpc_planned_power).state != req_power_10w) {
+            id(mpc_planned_power).publish_state((float) req_power_10w);
+          }
+
+          if (id(mpc_control_enabled).state) {
+            bool mode_changed = (req_mode != id(mpc_last_written_mode));
+            bool power_changed = (std::abs(req_power_10w - id(mpc_last_written_power_w)) >= MIN_WRITE_DELTA_W) ||
+                                 (req_power_10w == 0 && id(mpc_last_written_power_w) != 0);
+            bool keepalive = (id(mpc_last_write_ms) == 0) || (now - id(mpc_last_write_ms) >= KEEPALIVE_MS);
+
+            if (mode_changed || power_changed || keepalive) {
+              uint16_t reg_power = (uint16_t) (req_power_10w / 10);
+              uint16_t reg_mode = (uint16_t) req_mode;
+              id(solis)->queue_command(
+                esphome::modbus_controller::ModbusCommandItem::create_write_single_command(id(solis), 43136, reg_power)
+              );
+              id(solis)->queue_command(
+                esphome::modbus_controller::ModbusCommandItem::create_write_single_command(id(solis), 43135, reg_mode)
+              );
+              id(mpc_last_written_mode) = req_mode;
+              id(mpc_last_written_power_w) = req_power_10w;
+              id(mpc_last_write_ms) = now;
+            }
+          }
+
+          if (id(mpc_zero_export_request).state) {
+            if (!std::isnan(id(meter_l1).state) && !std::isnan(id(meter_l2).state) &&
+                !std::isnan(id(meter_l3).state)) {
+              float total_grid_w = id(meter_l1).state + id(meter_l2).state + id(meter_l3).state;
+              if (total_grid_w < -100.0f) {
+                id(mpc_export_ticks) = std::min(6, id(mpc_export_ticks) + 1);
+              } else if (!id(mpc_zero_export_triggered).state) {
+                id(mpc_export_ticks) = 0;
+              }
+            }
+            bool trig = (id(mpc_export_ticks) >= 6);
+            if (!id(mpc_zero_export_triggered).has_state() || id(mpc_zero_export_triggered).state != trig) {
+              id(mpc_zero_export_triggered).publish_state(trig);
+            }
+          } else {
+            id(mpc_export_ticks) = 0;
+            if (!id(mpc_zero_export_triggered).has_state() || id(mpc_zero_export_triggered).state) {
+              id(mpc_zero_export_triggered).publish_state(false);
+            }
+          }
+
+          if (id(mpc_control_enabled).state && !ha_stale) {
+            if (id(mpc_zero_export_triggered).state && !id(mpc_zero_export_written)) {
+              if (std::isnan(id(export_power_limit).state) || id(export_power_limit).state > 50.0f) {
+                id(solis)->queue_command(
+                  esphome::modbus_controller::ModbusCommandItem::create_write_single_command(id(solis), 43074, 0)
+                );
+              }
+              id(mpc_zero_export_written) = true;
+            } else if (!id(mpc_zero_export_request).state && id(mpc_zero_export_written)) {
+              id(solis)->queue_command(
+                esphome::modbus_controller::ModbusCommandItem::create_write_single_command(id(solis), 43074, NORMAL_EXPORT_LIMIT_100W)
+              );
+              id(mpc_zero_export_written) = false;
+            }
+          }

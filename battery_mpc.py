@@ -11,7 +11,22 @@ import numpy as np
 from scipy.optimize import linprog
 
 WEATHER_ENTITY = "weather.smhi_home"
+ENT_BAT_SOC = "sensor.energi_solis_inverter_solis_battery_soc"
+ENT_PRICES = "sensor.nordpool_se3_48h_context"
+ENT_PLAN = "sensor.battery_mpc_plan"
+ENT_SAVINGS = "sensor.battery_mpc_savings"
+ENT_MPC_CMD = "select.energi_solis_inverter_solis_mpc_command"
+ENT_MPC_POWER = "number.energi_solis_inverter_solis_mpc_target_power"
+ENT_MPC_SOC_MIN = "number.energi_solis_inverter_solis_mpc_soc_min"
+ENT_MPC_SOC_MAX = "number.energi_solis_inverter_solis_mpc_soc_max"
+ENT_MPC_HEARTBEAT = "button.energi_solis_inverter_solis_mpc_heartbeat"
+ENT_MPC_ZERO_EXPORT = "switch.energi_solis_inverter_solis_mpc_zero_export_request"
 LOCAL_TZ = ZoneInfo("Europe/Stockholm")
+
+TEMP_MIN_C, TEMP_MAX_C = -40.0, 45.0
+PRICE_MIN_SEK, PRICE_MAX_SEK = -20.0, 50.0
+CYCLE_COST_MAX = 5.0
+MAX_SLOT_STALENESS_S = 1800
 
 BAT_CAPACITY_KWH = 11.52
 SOC_FLOOR_PCT = 11.0
@@ -29,12 +44,12 @@ LOAD_SCALE = 1.0
 
 # --- Heat pump price-aware heating load + base load model ---
 T_BAL_C = 13.5                 # balance point; above it only standby draw
-STANDBY_KWH_DAY = 2.438        # kWh/day at/above T_BAL_C (hot water etc.)
-SLOPE_KWH_PER_C = 1.187        # kWh/day per degC below T_BAL_C
-SLOPE_BELOW_0_EXTRA = 1.037    # additional kWh/day per degC below 0 degC
+STANDBY_KWH_DAY = 2.454        # kWh/day at/above T_BAL_C (hot water etc.)
+SLOPE_KWH_PER_C = 1.159        # kWh/day per degC below T_BAL_C
+SLOPE_BELOW_0_EXTRA = 1.515    # additional kWh/day per degC below 0 degC
 DAILY_CAP_KWH = 60.0           # raised: 12 Dec drew >4 kWh/h on NIBE
 MAX_SLOT_KW = 5.0              # raised from 3.5 (12 Dec hours of 4.1-4.3 kWh seen)
-QUANTILE_WEIGHTS = [1.233, 1.119, 1.051, 0.883, 0.715]
+QUANTILE_WEIGHTS = [1.227, 1.129, 1.046, 0.871, 0.727]
 BASE_LOAD_KW = [
     [0.597, 0.767, 0.589, 0.583, 0.598, 0.476, 0.485, 0.599, 0.241, 0.126, 0.089, 0.183,
      0.090, 0.138, 0.099, 0.162, 0.349, 0.683, 0.494, 0.580, 0.930, 0.852, 0.833, 0.619],
@@ -131,9 +146,10 @@ def estimate_base_load_kw(hour_local, is_weekend=False, profile=None):
 ANNEX_GROUPS = {
     "annex_hp": {"energy_entity": "sensor.varmepump_energy",
                  "setpoint_entity": "input_number.annex_target_temperature", "k0": 0.33},
-    "floor_badrum_hall": {"energy_entity": None,   # add the floor-heating kWh sensor here
-                          "setpoint_entity": "input_number.annex_badrum_hall_target_temperature",
-                          "k0": 0.40},
+    "floor_badrum": {"energy_entity": "sensor.badrum_termostat_summation_delivered",
+                     "setpoint_entity": "input_number.annex_badrum_hall_target_temperature", "k0": 0.24},
+    "floor_hall": {"energy_entity": "sensor.hall_termostat_summation_delivered",
+                   "setpoint_entity": "input_number.annex_badrum_hall_target_temperature", "k0": 0.16},
     # "forrad": {"energy_entity": None, "setpoint_entity": "input_number.forrad_temperatur", "k0": ...},
 }
 ANNEX_PRIOR_DEGDAYS = 3.0      # prior weight (degC*days) when blending k with the learned value
@@ -146,6 +162,24 @@ def estimate_annex_kw(temp_c, setpoints, k_by_group):
         k_by_group[g] * max(0.0, setpoints[g] - temp_c) / 24.0
         for g in ANNEX_GROUPS if g in setpoints
     )
+
+
+def estimate_annex_profile_kw(slots, setpoints, k_by_group):
+    """Distribute each day's Annex heating across slots using within-day price quintiles."""
+    per_day = defaultdict(list)
+    for i, s in enumerate(slots):
+        per_day[s["day_key"]].append(i)
+    out = [0.0] * len(slots)
+    for idx in per_day.values():
+        day_sum = sum(estimate_annex_kw(slots[i]["temp_c"], setpoints, k_by_group) for i in idx)
+        if day_sum <= 0.0:
+            continue
+        weights = [_weight(q) for q in _rank_quantiles([slots[i]["price"] for i in idx])]
+        w_sum = sum(weights)
+        if w_sum > 0.0:
+            for i, w in zip(idx, weights):
+                out[i] = day_sum * w / w_sum
+    return out
 
 
 # --- Rolling 2-week learner for base load, heating bias and Annex slopes ---
@@ -188,6 +222,20 @@ def terminal_energy_value(buy_prices: list) -> float:
     return max(0.0, med * ETA_DIS)
 
 
+def map_action_to_solis(action: str, p_chg_kw: float, p_dis_kw: float, soc_min: int, soc_max: int):
+    """Map LP action + power to (esp_command, target_power_w, soc_min, soc_max)."""
+    round_100w = lambda kw: int(round(max(0.0, kw) * 1000.0 / 100.0) * 100)
+    if action == "Charge":
+        return "Charge", max(100, min(9000, round_100w(p_chg_kw))), int(SOC_FLOOR_PCT), int(soc_max)
+    if action == "Export":
+        return "Discharge", max(100, min(8000, round_100w(p_dis_kw))), int(soc_min), int(SOC_CEIL_PCT)
+    if action == "Discharge":
+        return "Self-Use", 0, int(soc_min), int(SOC_CEIL_PCT)
+    if action == "Hold":
+        return "Hold", 0, int(soc_min), int(soc_max)
+    return "Self-Use", 0, int(SOC_FLOOR_PCT), int(SOC_CEIL_PCT)
+
+
 class LoadLearner:
     """Samples cumulative energy counters every run, keeps a rolling window on disk."""
 
@@ -199,14 +247,56 @@ class LoadLearner:
         try:
             with open(path) as fh:
                 data = json.load(fh)
-            self.records = data.get("records", [])
-            self.last = data.get("last")
+            if not isinstance(data, dict):
+                return
+            raw_records = data.get("records", [])
+            if isinstance(raw_records, list):
+                req = ("ts", "dt_h", "house", "hp", "temp", "h", "we", "day")
+                for r in raw_records:
+                    if not isinstance(r, dict) or not all(k in r for k in req):
+                        continue
+                    nums = (r["ts"], r["dt_h"], r["house"], r["hp"], r["temp"])
+                    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in nums):
+                        continue
+                    if (
+                        r["dt_h"] <= 0
+                        or not (TEMP_MIN_C <= r["temp"] <= TEMP_MAX_C)
+                        or isinstance(r["h"], bool) or not isinstance(r["h"], int) or not (0 <= r["h"] < 24)
+                        or not isinstance(r["we"], bool)
+                        or not isinstance(r["day"], str)
+                    ):
+                        continue
+                    self.records.append(r)
+            last = data.get("last")
+            if (
+                isinstance(last, dict)
+                and not isinstance(last.get("ts"), bool)
+                and isinstance(last.get("ts"), (int, float))
+                and math.isfinite(last["ts"])
+                and isinstance(last.get("c"), dict)
+                and all(
+                    not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+                    for v in last["c"].values()
+                )
+            ):
+                self.last = last
         except Exception:
             pass
 
     def add_sample(self, ts, counters, temp_c, local_dt, setpoints):
         """counters: kWh totals for imp/exp/pv/chg/dis/hp plus 'g_<group>' for metered Annex
         groups. setpoints: {group: degC}. Returns True if a record was added."""
+        if (
+            isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts)
+            or isinstance(temp_c, bool) or not isinstance(temp_c, (int, float))
+            or not math.isfinite(temp_c) or not (TEMP_MIN_C <= temp_c <= TEMP_MAX_C)
+            or not isinstance(counters, dict)
+            or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                for v in counters.values()
+            )
+        ):
+            return False
         prev, self.last = self.last, {"ts": ts, "c": counters}
         added = False
         if prev is not None and set(prev["c"]) == set(counters):
@@ -338,6 +428,131 @@ class LoadLearner:
         if n < HP_SCALE_MIN_DAYS or mod <= 0:
             return 1.0
         return max(HP_SCALE_MIN, min(HP_SCALE_MAX, act / mod))
+
+
+class SavingsTracker:
+    """Tracks realized battery arbitrage savings in SEK (accounts for ETA_CHG/ETA_DIS, no hurdle)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.total_sek = 0.0
+        self.today_sek = 0.0
+        self.today_key = ""
+        self.month_sek = 0.0
+        self.month_key = ""
+        self.stored_kwh = 0.0
+        self.cost_basis_sek = 0.0
+        self.discharged_kwh = 0.0
+        self.last = None
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return
+            for attr in ("total_sek", "today_sek", "month_sek", "stored_kwh", "cost_basis_sek", "discharged_kwh"):
+                v = data.get(attr, 0.0)
+                if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v):
+                    setattr(self, attr, float(v))
+            if isinstance(data.get("today_key"), str):
+                self.today_key = data["today_key"]
+            if isinstance(data.get("month_key"), str):
+                self.month_key = data["month_key"]
+            last = data.get("last")
+            req = ("ts", "soc", "buy", "sell", "imp", "exp")
+            if isinstance(last, dict) and all(
+                not isinstance(last.get(k), bool)
+                and isinstance(last.get(k), (int, float))
+                and math.isfinite(last[k])
+                for k in req
+            ):
+                self.last = {k: float(last[k]) for k in req}
+        except Exception:
+            pass
+
+    def _save(self):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({
+                    "total_sek": self.total_sek,
+                    "today_sek": self.today_sek,
+                    "today_key": self.today_key,
+                    "month_sek": self.month_sek,
+                    "month_key": self.month_key,
+                    "stored_kwh": self.stored_kwh,
+                    "cost_basis_sek": self.cost_basis_sek,
+                    "discharged_kwh": self.discharged_kwh,
+                    "last": self.last,
+                }, fh)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def update(self, ts, soc_pct, buy_price, sell_price, imp_kwh, exp_kwh, local_dt):
+        """Update inventory cost basis on charge and book realized SEK savings on discharge."""
+        day_key = local_dt.strftime("%Y-%m-%d")
+        month_key = local_dt.strftime("%Y-%m")
+        if self.today_key != day_key:
+            self.today_key = day_key
+            self.today_sek = 0.0
+        if self.month_key != month_key:
+            self.month_key = month_key
+            self.month_sek = 0.0
+
+        vals = (ts, soc_pct, buy_price, sell_price, imp_kwh, exp_kwh)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vals):
+            return 0.0
+        if not (0.0 <= soc_pct <= 100.0):
+            return 0.0
+
+        sample = {"ts": float(ts), "soc": float(soc_pct), "buy": float(buy_price),
+                  "sell": float(sell_price), "imp": float(imp_kwh), "exp": float(exp_kwh)}
+
+        if self.last is None:
+            self.stored_kwh = max(0.0, (soc_pct - SOC_FLOOR_PCT) / 100.0 * BAT_CAPACITY_KWH)
+            self.cost_basis_sek = self.stored_kwh * (buy_price / ETA_CHG)
+            self.last = sample
+            self._save()
+            return 0.0
+
+        prev = self.last
+        dt_h = (ts - prev["ts"]) / 3600.0
+        self.last = sample
+        delta_sek = 0.0
+
+        if 0.02 <= dt_h <= 1.0:
+            p_buy, p_sell = prev["buy"], prev["sell"]
+            d_imp = max(0.0, imp_kwh - prev["imp"])
+            d_exp = max(0.0, exp_kwh - prev["exp"])
+            de = ((soc_pct - prev["soc"]) / 100.0) * BAT_CAPACITY_KWH
+
+            if de > 1e-6:
+                ac_in = de / ETA_CHG
+                from_grid = min(ac_in, d_imp)
+                from_pv = ac_in - from_grid
+                self.stored_kwh += de
+                self.cost_basis_sek += from_grid * p_buy + from_pv * p_sell
+            elif de < -1e-6:
+                out_int = -de
+                ac_out = out_int * ETA_DIS
+                to_grid = min(ac_out, d_exp)
+                to_house = ac_out - to_grid
+                revenue = to_house * p_buy + to_grid * p_sell
+                if self.stored_kwh > 1e-6:
+                    frac = min(1.0, out_int / self.stored_kwh)
+                    used_cost = self.cost_basis_sek * frac
+                    self.stored_kwh = max(0.0, self.stored_kwh - out_int)
+                    self.cost_basis_sek = max(0.0, self.cost_basis_sek - used_cost)
+                else:
+                    used_cost = (out_int / ETA_CHG) * p_buy
+                delta_sek = revenue - used_cost
+                self.total_sek += delta_sek
+                self.today_sek += delta_sek
+                self.month_sek += delta_sek
+                self.discharged_kwh += ac_out
+
+        self._save()
+        return delta_sek
 
 
 # --- Clear-sky maximum PV output model (Uddevalla) ---
@@ -508,10 +723,12 @@ def pmax(day_in_year):
     return out
 
 
-class ShadowBatteryMPC(hass.Hass):
+class BatteryMPC(hass.Hass):
     def initialize(self):
         self._pmax_cache = {}
-        self.learner = LoadLearner(os.path.join(os.path.dirname(os.path.abspath(__file__)), "load_learner.json"))
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        self.learner = LoadLearner(os.path.join(app_dir, "load_learner.json"))
+        self.savings = SavingsTracker(os.path.join(app_dir, "battery_savings.json"))
         self.run_in(self.run_step, 5)
         for minute in (0, 15, 30, 45):
             self.run_hourly(self.run_step, f"00:{minute:02d}:00")
@@ -521,13 +738,24 @@ class ShadowBatteryMPC(hass.Hass):
 
     def read_float(self, entity_id: str, default: float, attribute: str = None) -> float:
         val = self.get_state(entity_id, attribute=attribute)
-        return float(val) if val not in (None, "unknown", "unavailable") else default
+        if val in (None, "unknown", "unavailable", "") or isinstance(val, bool):
+            return default
+        try:
+            v = float(val)
+        except (TypeError, ValueError):
+            return default
+        return v if math.isfinite(v) else default
 
     def read_kwh(self, entity_id: str) -> float:
         val = self.get_state(entity_id)
-        if val in (None, "unknown", "unavailable"):
+        if val in (None, "unknown", "unavailable", "") or isinstance(val, bool):
             raise ValueError(f"{entity_id} unavailable")
-        v = float(val)
+        try:
+            v = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{entity_id} invalid float: {val!r}") from exc
+        if not math.isfinite(v) or v < 0.0:
+            raise ValueError(f"{entity_id} out of range: {v}")
         unit = self.get_state(entity_id, attribute="unit_of_measurement")
         if unit == "Wh":
             v /= 1000.0
@@ -568,33 +796,51 @@ class ShadowBatteryMPC(hass.Hass):
                 entity_id=WEATHER_ENTITY,
                 type="hourly",
             )
+            if not isinstance(resp, dict):
+                return hourly
             forecast_list = (
                 resp.get("result", {})
                 .get("response", {})
                 .get(WEATHER_ENTITY, {})
                 .get("forecast", [])
             )
+            if not isinstance(forecast_list, list):
+                return hourly
             for item in forecast_list:
-                dt_str = item.get("datetime")
-                if dt_str is None:
+                if not isinstance(item, dict):
                     continue
-                dt = datetime.fromisoformat(dt_str)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                dt_utc = dt.astimezone(timezone.utc)
+                try:
+                    dt_str = item.get("datetime")
+                    if dt_str is None:
+                        continue
+                    dt = datetime.fromisoformat(dt_str)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    dt_utc = dt.astimezone(timezone.utc)
 
-                cov = item.get("cloud_coverage")
-                if cov is not None:
-                    cov_frac = max(0.0, min(1.0, float(cov) / 100.0))
-                    cloud_factor = (1.0 - 0.75 * (cov_frac ** 1.3)) * fallback_cloud_factor
-                else:
-                    cloud_factor = fallback_cloud_factor
+                    cov = item.get("cloud_coverage")
+                    if cov is not None:
+                        cov_f = float(cov)
+                        if math.isfinite(cov_f):
+                            cov_frac = max(0.0, min(1.0, cov_f / 100.0))
+                            cloud_factor = (1.0 - 0.75 * (cov_frac ** 1.3)) * fallback_cloud_factor
+                        else:
+                            cloud_factor = fallback_cloud_factor
+                    else:
+                        cloud_factor = fallback_cloud_factor
 
-                temp_c = float(item["temperature"]) if item.get("temperature") is not None else None
-                hourly[(dt_utc.year, dt_utc.month, dt_utc.day, dt_utc.hour)] = {
-                    "cloud_factor": cloud_factor,
-                    "temp_c": temp_c,
-                }
+                    temp_c = None
+                    if item.get("temperature") is not None:
+                        t_val = float(item["temperature"])
+                        if math.isfinite(t_val) and TEMP_MIN_C <= t_val <= TEMP_MAX_C:
+                            temp_c = t_val
+
+                    hourly[(dt_utc.year, dt_utc.month, dt_utc.day, dt_utc.hour)] = {
+                        "cloud_factor": cloud_factor,
+                        "temp_c": temp_c,
+                    }
+                except (TypeError, ValueError):
+                    continue
         except Exception as exc:
             self.log(f"SMHI forecast fetch failed, using fallback values: {exc}", level="WARNING")
         return hourly
@@ -612,6 +858,16 @@ class ShadowBatteryMPC(hass.Hass):
 
     def solve_lp(self, e0: float, buy_prices: list, sell_prices: list, net_loads_kw: list, cycle_cost: float):
         n = len(buy_prices)
+        if n < 2 or len(sell_prices) != n or len(net_loads_kw) != n:
+            raise ValueError(f"Invalid LP horizon length: {n}")
+        if (
+            not math.isfinite(e0)
+            or not math.isfinite(cycle_cost)
+            or not all(math.isfinite(x) for x in buy_prices)
+            or not all(math.isfinite(x) for x in sell_prices)
+            or not all(math.isfinite(x) for x in net_loads_kw)
+        ):
+            raise ValueError("Non-finite input passed to solve_lp")
         e0 = max(E_MIN, min(E_MAX, e0))
 
         # Decision variables per slot t:
@@ -653,7 +909,7 @@ class ShadowBatteryMPC(hass.Hass):
 
         bounds = (
             [(0.0, max(P_IMP_MAX_KW, net_loads_kw[t])) for t in range(n)]
-            + [(0.0, P_EXP_MAX_KW)] * n
+            + [(0.0, max(P_EXP_MAX_KW, -net_loads_kw[t])) for t in range(n)]
             + [(0.0, P_CHG_MAX_KW)] * n
             + [(0.0, P_DIS_MAX_KW)] * n
         )
@@ -674,7 +930,8 @@ class ShadowBatteryMPC(hass.Hass):
         return p_exp, p_chg, p_dis, soc_traj
 
     def derive_band(self, current_soc: float, p_exp, p_chg, p_dis, soc_traj: list, times: list):
-        soc_max = 100
+        lo_floor = int(SOC_FLOOR_PCT)
+        hi_ceil = int(SOC_CEIL_PCT)
         if p_chg[0] > 0.05:
             action = "Charge"
             peak = soc_traj[0]
@@ -683,7 +940,8 @@ class ShadowBatteryMPC(hass.Hass):
                     peak = max(peak, soc_traj[t + 1])
                 else:
                     break
-            soc_min = int(math.ceil(peak))
+            soc_min = lo_floor
+            soc_max = max(lo_floor, min(hi_ceil, int(math.ceil(peak))))
         elif p_exp[0] > 0.05:
             action = "Export"
             trough = soc_traj[0]
@@ -692,7 +950,8 @@ class ShadowBatteryMPC(hass.Hass):
                     trough = min(trough, soc_traj[t + 1])
                 else:
                     break
-            soc_min = max(int(SOC_FLOOR_PCT), int(math.floor(trough)))
+            soc_min = max(lo_floor, min(hi_ceil, int(math.floor(trough))))
+            soc_max = hi_ceil
         elif p_dis[0] > 0.05:
             action = "Discharge"
             trough = soc_traj[0]
@@ -701,10 +960,12 @@ class ShadowBatteryMPC(hass.Hass):
                     trough = min(trough, soc_traj[t + 1])
                 else:
                     break
-            soc_min = max(int(SOC_FLOOR_PCT), int(math.floor(trough)))
+            soc_min = max(lo_floor, min(hi_ceil, int(math.floor(trough))))
+            soc_max = hi_ceil
         else:
             action = "Hold"
-            soc_min = max(int(SOC_FLOOR_PCT), int(round(current_soc)))
+            soc_min = max(lo_floor, min(hi_ceil, int(round(current_soc))))
+            soc_max = hi_ceil
 
         target_soc, target_time = soc_traj[0], times[0]
         for t in range(1, len(soc_traj)):
@@ -716,17 +977,60 @@ class ShadowBatteryMPC(hass.Hass):
 
         return action, soc_min, soc_max, target_soc, target_time
 
+    def dispatch_to_solis(self, esp_cmd: str, power_w: int, soc_min: int, soc_max: int, zero_export: bool = False):
+        calls = [
+            ("number/set_value", {"entity_id": ENT_MPC_SOC_MIN, "value": int(soc_min)}),
+            ("number/set_value", {"entity_id": ENT_MPC_SOC_MAX, "value": int(soc_max)}),
+            ("number/set_value", {"entity_id": ENT_MPC_POWER, "value": int(power_w)}),
+            ("select/select_option", {"entity_id": ENT_MPC_CMD, "option": esp_cmd}),
+            ("switch/turn_on" if zero_export else "switch/turn_off", {"entity_id": ENT_MPC_ZERO_EXPORT}),
+            ("button/press", {"entity_id": ENT_MPC_HEARTBEAT}),
+        ]
+        for service, data in calls:
+            try:
+                self.call_service(service, **data)
+            except Exception as exc:
+                self.log(f"Solis dispatch warning ({service} {data.get('entity_id')}): {exc}", level="WARNING")
+
+    def safe_fallback(self, reason: str):
+        self.log(f"Battery MPC fallback -> Self-Use: {reason}", level="ERROR")
+        self.dispatch_to_solis("Self-Use", 0, int(SOC_FLOOR_PCT), int(SOC_CEIL_PCT), zero_export=False)
+        self.set_state(
+            ENT_PLAN,
+            state="Self-Use",
+            attributes={
+                "friendly_name": "Battery MPC Plan",
+                "status": "fallback",
+                "fallback_reason": reason,
+            },
+        )
+
     def run_step(self, kwargs):
+        try:
+            self._run_step_impl()
+        except Exception as exc:
+            self.safe_fallback(f"Unhandled error: {exc}")
+
+    def _run_step_impl(self):
         now_utc = datetime.now(timezone.utc)
         slot_start = self.floor_15min(now_utc)
 
-        real_soc = float(self.get_state("sensor.energi_solis_inverter_solis_battery_soc"))
-        sim_soc = self.read_float("input_number.simulated_soc", real_soc)
-        cycle_cost = self.read_float("input_number.battery_cycle_cost", 0.25)
+        real_soc = self.read_float(ENT_BAT_SOC, float("nan"))
+        if not math.isfinite(real_soc) or not (0.0 <= real_soc <= 100.0):
+            self.safe_fallback(f"Battery SOC unavailable/out of range: {real_soc}")
+            return
+
+        cycle_cost = max(0.0, min(CYCLE_COST_MAX, self.read_float("input_number.battery_cycle_cost", 0.25)))
         fallback_factor = max(0.0, min(1.0, self.read_float("input_number.solar_cloud_factor", 1.0)))
-        fallback_temp_c = self.read_float(
-            "sensor.current_outdoor_temperature_bt1_30002",
-            self.read_float(WEATHER_ENTITY, 5.0, attribute="temperature"),
+        fallback_temp_c = max(
+            TEMP_MIN_C,
+            min(
+                TEMP_MAX_C,
+                self.read_float(
+                    ENT_TEMP,
+                    self.read_float(WEATHER_ENTITY, 5.0, attribute="temperature"),
+                ),
+            ),
         )
 
         grid_credit = self.read_float("input_number.grid_credit", 0.0)
@@ -742,53 +1046,78 @@ class ShadowBatteryMPC(hass.Hass):
         base_profile, residual_beta = self.learner.residual_model()
         hp_scale = self.learner.hp_scale()
         annex_k = self.learner.annex_k()
-        live_sp = {g: v for g, v in setpoints.items() if not math.isnan(v)}
+        live_sp = {
+            g: v for g, v in setpoints.items()
+            if math.isfinite(v) and TEMP_MIN_C <= v <= TEMP_MAX_C
+        }
 
-        prices_raw = self.get_state("sensor.nordpool_se3_48h_context", attribute="prices") or []
+        prices_raw = self.get_state(ENT_PRICES, attribute="prices")
+        if not isinstance(prices_raw, list):
+            self.safe_fallback("Price attribute missing or not a list")
+            return
+
+        parsed_prices = {}
+        for entry in prices_raw:
+            if not isinstance(entry, dict) or "time" not in entry or "price" not in entry:
+                continue
+            try:
+                t = datetime.fromisoformat(entry["time"])
+                if t.tzinfo is None:
+                    t = t.replace(tzinfo=timezone.utc)
+                t_utc = t.astimezone(timezone.utc)
+                buy_price = float(entry["price"])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(buy_price) or not (PRICE_MIN_SEK <= buy_price <= PRICE_MAX_SEK):
+                continue
+            if t_utc >= slot_start and t_utc not in parsed_prices:
+                parsed_prices[t_utc] = (entry["time"], buy_price)
+
+        if len(parsed_prices) < 2:
+            self.safe_fallback("Insufficient valid future price slots")
+            return
+
+        sorted_times = sorted(parsed_prices)
+        if abs((sorted_times[0] - slot_start).total_seconds()) > MAX_SLOT_STALENESS_S:
+            self.safe_fallback(f"First price slot stale ({sorted_times[0].isoformat()})")
+            return
+
         future = []
         last_known_temp = fallback_temp_c
-        for entry in prices_raw:
-            t = datetime.fromisoformat(entry["time"])
-            if t.tzinfo is None:
-                t = t.replace(tzinfo=timezone.utc)
-            t_utc = t.astimezone(timezone.utc)
-            if t_utc >= slot_start:
-                t_local = t_utc.astimezone(LOCAL_TZ)
-                buy_price = float(entry["price"])
-                raw_spot = ((buy_price - energiskatt - grid_cost) / 1.25) - provider_markup
-                sell_price = raw_spot + grid_credit
-                if not future and not math.isnan(current_sales_sensor):
-                    sell_price = current_sales_sensor
+        for t_utc in sorted_times:
+            time_str, np_price = parsed_prices[t_utc]
+            t_local = t_utc.astimezone(LOCAL_TZ)
+            raw_spot = (np_price - energiskatt - grid_cost) / 1.25
+            buy_price = np_price + provider_markup * 1.25
+            sell_price = raw_spot + grid_credit
+            if not future and math.isfinite(current_sales_sensor) and PRICE_MIN_SEK <= current_sales_sensor <= PRICE_MAX_SEK:
+                sell_price = current_sales_sensor
 
-                smhi_slot = smhi_hourly.get((t_utc.year, t_utc.month, t_utc.day, t_utc.hour))
-                if smhi_slot is not None and smhi_slot["temp_c"] is not None:
-                    temp_c = smhi_slot["temp_c"]
-                    last_known_temp = temp_c
-                else:
-                    temp_c = last_known_temp
+            smhi_slot = smhi_hourly.get((t_utc.year, t_utc.month, t_utc.day, t_utc.hour))
+            if smhi_slot is not None and smhi_slot["temp_c"] is not None:
+                temp_c = smhi_slot["temp_c"]
+                last_known_temp = temp_c
+            else:
+                temp_c = last_known_temp
 
-                base_kw = estimate_base_load_kw(
-                    t_local.hour, is_weekend=(t_local.weekday() >= 5), profile=base_profile
-                )
-                solar_kw = self.get_solar_kw(t_utc, smhi_hourly, fallback_factor)
-                future.append({
-                    "time": entry["time"],
-                    "buy": buy_price,
-                    "sell": sell_price,
-                    "temp_c": temp_c,
-                    "day_key": t_local.strftime("%Y-%m-%d"),
-                    "base_kw": base_kw,
-                    "solar_kw": solar_kw,
-                })
-
-        if len(future) < 2:
-            self.log("Insufficient future price slots", level="WARNING")
-            return
+            base_kw = estimate_base_load_kw(
+                t_local.hour, is_weekend=(t_local.weekday() >= 5), profile=base_profile
+            )
+            solar_kw = self.get_solar_kw(t_utc, smhi_hourly, fallback_factor)
+            future.append({
+                "time": time_str,
+                "buy": buy_price,
+                "sell": sell_price,
+                "temp_c": temp_c,
+                "day_key": t_local.strftime("%Y-%m-%d"),
+                "base_kw": base_kw,
+                "solar_kw": solar_kw,
+            })
 
         hp_slots = [{"temp_c": f["temp_c"], "price": f["buy"], "day_key": f["day_key"]} for f in future]
         hp_kw_list = estimate_heating_profile_kw(hp_slots, slot_minutes=15, scale=hp_scale)
 
-        annex_kw_list = [estimate_annex_kw(f["temp_c"], live_sp, annex_k) for f in future]
+        annex_kw_list = estimate_annex_profile_kw(hp_slots, live_sp, annex_k)
         res_heat_kw_list = [estimate_residual_heating_kw(f["temp_c"], residual_beta) for f in future]
 
         buy_prices = [f["buy"] for f in future]
@@ -805,15 +1134,36 @@ class ShadowBatteryMPC(hass.Hass):
         action, soc_min, soc_max, target_y, target_x = self.derive_band(
             real_soc, p_exp, p_chg, p_dis, soc_traj_real, times
         )
-
-        _, _, _, soc_traj_sim = self.solve_lp(
-            BAT_CAPACITY_KWH * (sim_soc / 100.0), buy_prices, sell_prices, net_loads_kw, cycle_cost
+        esp_cmd, target_power_w, esp_soc_min, esp_soc_max = map_action_to_solis(
+            action, float(p_chg[0]), float(p_dis[0] + p_exp[0]), soc_min, soc_max
         )
-        next_sim_soc = soc_traj_sim[1]
-        self.call_service(
-            "input_number/set_value",
-            entity_id="input_number.simulated_soc",
-            value=next_sim_soc,
+        self.dispatch_to_solis(
+            esp_cmd, target_power_w, esp_soc_min, esp_soc_max, zero_export=(sell_prices[0] < 0.0)
+        )
+
+        try:
+            imp_kwh = self.read_kwh(ENT_IMPORT)
+            exp_kwh = self.read_kwh(ENT_EXPORT)
+        except ValueError:
+            imp_kwh = exp_kwh = float("nan")
+        self.savings.update(
+            time.time(), real_soc, buy_prices[0], sell_prices[0], imp_kwh, exp_kwh, datetime.now(LOCAL_TZ)
+        )
+        self.set_state(
+            ENT_SAVINGS,
+            state=f"{self.savings.total_sek:.2f}",
+            attributes={
+                "friendly_name": "Battery MPC Savings",
+                "unit_of_measurement": "SEK",
+                "device_class": "monetary",
+                "state_class": "total",
+                "today_sek": f"{self.savings.today_sek:.2f}",
+                "month_sek": f"{self.savings.month_sek:.2f}",
+                "total_sek": f"{self.savings.total_sek:.2f}",
+                "stored_kwh": f"{self.savings.stored_kwh:.2f}",
+                "cost_basis_sek": f"{self.savings.cost_basis_sek:.2f}",
+                "discharged_kwh": f"{self.savings.discharged_kwh:.2f}",
+            },
         )
 
         total_forecast_solar_kwh = round(sum(f["solar_kw"] * DT for f in future), 2)
@@ -821,21 +1171,26 @@ class ShadowBatteryMPC(hass.Hass):
 
         # Compact parallel arrays for dashboard plotting (15-min slots)
         plan_t = [f["time"] for f in future]
-        plan_soc = [round(s, 1) for s in soc_traj_real[:len(future)]]
-        plan_solar = [round(f["solar_kw"], 2) for f in future]
+        plan_soc = [round(s, 1) for s in soc_traj_real[1:]]
+        # AppDaemon's set_state strips falsy 0.0 values from attribute lists, shifting
+        # daytime solar into night slots on parallel-array charts; floor at 0.0001 kW.
+        plan_solar = [max(0.0001, round(f["solar_kw"], 2)) for f in future]
         plan_load = [round((f["base_kw"] + hp_kw + ax_kw + rh_kw) * LOAD_SCALE, 2)
                      for f, hp_kw, ax_kw, rh_kw in zip(future, hp_kw_list, annex_kw_list, res_heat_kw_list)]
+        plan_buy = [round(f["buy"], 3) or 0.0001 for f in future]
+        plan_sell = [round(f["sell"], 3) or 0.0001 for f in future]
 
         self.set_state(
-            "sensor.shadow_battery_plan",
+            ENT_PLAN,
             state=action,
             attributes={
-                "friendly_name": "Shadow Battery Plan",
+                "friendly_name": "Battery MPC Plan",
+                "status": "ok",
                 "real_soc": real_soc,
-                "simulated_soc": sim_soc,
-                "next_simulated_soc": next_sim_soc,
                 "soc_min": soc_min,
                 "soc_max": soc_max,
+                "charge_kw": round(float(p_chg[0]), 2),
+                "discharge_kw": round(float(p_dis[0]), 2),
                 "export_kw": round(float(p_exp[0]), 2),
                 "forecast_solar_kw": round(future[0]["solar_kw"], 2),
                 "forecast_solar_horizon_kwh": total_forecast_solar_kwh,
@@ -858,12 +1213,14 @@ class ShadowBatteryMPC(hass.Hass):
                 "plan_soc": plan_soc,
                 "plan_solar": plan_solar,
                 "plan_load": plan_load,
+                "plan_buy": plan_buy,
+                "plan_sell": plan_sell,
             },
         )
         self.log(
-            f"Shadow MPC: {action} | Load {future[0]['base_kw'] + hp_kw_list[0] + annex_kw_list[0] + res_heat_kw_list[0]:.2f} kW "
+            f"Battery MPC: {action} | SOC {real_soc:.0f}% (band [{soc_min}%, {soc_max}%]) | "
+            f"Load {future[0]['base_kw'] + hp_kw_list[0] + annex_kw_list[0] + res_heat_kw_list[0]:.2f} kW "
             f"(Base {future[0]['base_kw']:.2f} + HP {hp_kw_list[0]:.2f} + Annex {annex_kw_list[0]:.2f} "
             f"+ ResHeat {res_heat_kw_list[0]:.2f} @ {future[0]['temp_c']:.1f}C) | "
-            f"Solar {future[0]['solar_kw']:.2f} kW | Buy {buy_prices[0]:.2f} / Sell {sell_prices[0]:.2f} | "
-            f"Sim SOC {sim_soc}% -> {next_sim_soc}% | Band [{soc_min}%, {soc_max}%]"
+            f"Solar {future[0]['solar_kw']:.2f} kW | Buy {buy_prices[0]:.2f} / Sell {sell_prices[0]:.2f}"
         )
