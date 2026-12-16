@@ -435,7 +435,7 @@ switch:
     id: mpc_control_enabled
     name: "Solis MPC Control Enabled"
     optimistic: true
-    restore_mode: ALWAYS_OFF
+    restore_mode: RESTORE_DEFAULT_OFF
     turn_on_action:
       - lambda: |-
           id(mpc_last_ha_cmd_ms) = millis();
@@ -491,7 +491,7 @@ number:
     restore_value: false
     initial_value: 0
     min_value: 0
-    max_value: 9000
+    max_value: 10000
     step: 100
     unit_of_measurement: "W"
     mode: box
@@ -594,7 +594,7 @@ interval:
               float limit_w = id(mpc_phase_limit_a).state * PHASE_V;
               float max_phase_w = std::max(id(meter_l1).state, std::max(id(meter_l2).state, id(meter_l3).state));
               float p_chg_actual = std::max(0.0f, -id(inv_active_power).state);
-              float target_w = std::max(0.0f, std::min(9000.0f, id(mpc_target_power).state));
+              float target_w = std::max(0.0f, std::min(10000.0f, id(mpc_target_power).state));
 
               if (max_phase_w > limit_w) {
                 float p_safe = std::max(0.0f, p_chg_actual + 3.0f * (limit_w - max_phase_w));

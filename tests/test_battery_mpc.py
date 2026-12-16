@@ -196,10 +196,16 @@ class Safeguards(unittest.TestCase):
 
     def test_map_action_to_solis(self):
         self.assertEqual(m.map_action_to_solis("Charge", 4.37, 0.0, 11, 85), ("Charge", 4400, 11, 85))
+        self.assertEqual(m.map_action_to_solis("Charge", 10.5, 0.0, 11, 100), ("Charge", 10000, 11, 100))
         self.assertEqual(m.map_action_to_solis("Discharge", 0.0, 2.5, 25, 100), ("Self-Use", 0, 25, 100))
         self.assertEqual(m.map_action_to_solis("Export", 0.0, 5.24, 15, 100), ("Discharge", 5200, 15, 100))
         self.assertEqual(m.map_action_to_solis("Hold", 0.0, 0.0, 40, 100), ("Hold", 0, 40, 100))
         self.assertEqual(m.map_action_to_solis("Unknown", 0.0, 0.0, 40, 80), ("Self-Use", 0, 11, 100))
+
+    def test_dispatch_charge_kw(self):
+        self.assertEqual(m.dispatch_charge_kw(6.0, 6.0), m.P_CHG_MAX_KW)
+        self.assertEqual(m.dispatch_charge_kw(4.0, 2.0), 4.0)
+        self.assertEqual(m.dispatch_charge_kw(0.0, 12.5), 0.0)
 
     def test_run_step_fallback_on_bad_soc_or_prices(self):
         mpc_bad_soc = _DummyMPC({m.ENT_BAT_SOC: "unavailable"})

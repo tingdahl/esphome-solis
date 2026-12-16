@@ -35,7 +35,7 @@ BALANCE_INTERVAL_DAYS = 14.0
 BALANCE_FULL_SOC_PCT = 99.0
 E_MIN = BAT_CAPACITY_KWH * (SOC_FLOOR_PCT / 100.0)
 E_MAX = BAT_CAPACITY_KWH * (SOC_CEIL_PCT / 100.0)
-P_CHG_MAX_KW = 9.0
+P_CHG_MAX_KW = 10.0
 P_IMP_MAX_KW = 12.0  # 3x230V 20A fuses = 13.8 kW; leave ~1.8 kW phase-imbalance headroom
 P_DIS_MAX_KW = 8.0
 P_EXP_MAX_KW = 8.0
@@ -227,11 +227,24 @@ def terminal_energy_value(buy_prices: list) -> float:
     return max(0.0, med * ETA_DIS)
 
 
+def dispatch_charge_kw(p_chg_kw: float, net_load_kw: float) -> float:
+    """Return charge power to request from the ESP32.
+
+    If the LP hit its 3-phase import planning cap (P_IMP_MAX_KW), request full
+    P_CHG_MAX_KW so the ESP32's live 19 A per-phase clamp governs speed rather
+    than an idle forecasted load (e.g. NIBE). Otherwise keep p_chg_kw so partial
+    charge slots leave room for cheaper slots ahead.
+    """
+    if p_chg_kw > 0.05 and p_chg_kw + net_load_kw >= P_IMP_MAX_KW - 0.05:
+        return P_CHG_MAX_KW
+    return p_chg_kw
+
+
 def map_action_to_solis(action: str, p_chg_kw: float, p_dis_kw: float, soc_min: int, soc_max: int):
     """Map LP action + power to (esp_command, target_power_w, soc_min, soc_max)."""
     round_100w = lambda kw: int(round(max(0.0, kw) * 1000.0 / 100.0) * 100)
     if action == "Charge":
-        return "Charge", max(100, min(9000, round_100w(p_chg_kw))), int(SOC_FLOOR_PCT), int(soc_max)
+        return "Charge", max(100, min(int(P_CHG_MAX_KW * 1000), round_100w(p_chg_kw))), int(SOC_FLOOR_PCT), int(soc_max)
     if action == "Export":
         return "Discharge", max(100, min(8000, round_100w(p_dis_kw))), int(soc_min), int(SOC_CEIL_PCT)
     if action == "Discharge":
@@ -1242,7 +1255,7 @@ class BatteryMPC(hass.Hass):
             real_soc, p_exp, p_chg, p_dis, soc_traj_real, times
         )
         esp_cmd, target_power_w, esp_soc_min, esp_soc_max = map_action_to_solis(
-            action, float(p_chg[0]), float(p_dis[0] + p_exp[0]), soc_min, soc_max
+            action, dispatch_charge_kw(float(p_chg[0]), net_loads_kw[0]), float(p_dis[0] + p_exp[0]), soc_min, soc_max
         )
         self.dispatch_to_solis(
             esp_cmd, target_power_w, esp_soc_min, esp_soc_max, zero_export=(sell_prices[0] < 0.0)

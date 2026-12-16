@@ -93,7 +93,7 @@ Originally built as a passive bus sniffer alongside an Enequi Core controller, t
 
 ### 1. Zero Flash Wear Steering & ESP32-Side SOC Band
 - Solis hybrid SOC limit registers (`43010`, `43011`, `43024`, `43137`) and `43110` are **flash/EEPROM-backed**; writing them every 15 minutes (~35,000 writes/year) risks wearing out inverter flash.
-- Therefore, **all routine steering writes only to volatile RAM (`43135` and `43136`)**, and Home Assistant entities (`mpc_command`, `mpc_target_power`, `mpc_soc_min`, `mpc_soc_max`, `mpc_control_enabled`) use `restore_value: false` / `ALWAYS_OFF` so the ESP32 NVS isn't worn either.
+- Therefore, **all routine steering writes only to volatile RAM (`43135` and `43136`)**, and routine Home Assistant setpoint entities (`mpc_command`, `mpc_target_power`, `mpc_soc_min`, `mpc_soc_max`, `mpc_zero_export_request`) use `restore_value: false` / `ALWAYS_OFF` so the ESP32 NVS isn't worn either (`mpc_control_enabled` uses `RESTORE_DEFAULT_OFF` and only writes NVS on manual toggles).
 - Instead of sending SOC limits to inverter flash, the ESP32 reads `Solis Battery SOC` (`33139`) every `5s` and enforces `[soc_min, soc_max]` locally with an **anti-chatter latch (`mpc_soc_latched`)**:
   - `Charge`: latches to `Hold` (`43135=1, 43136=0`) once `SOC >= soc_max`.
   - `Discharge`: latches to `Hold` once `SOC <= soc_min`.
@@ -101,7 +101,7 @@ Originally built as a passive bus sniffer alongside an Enequi Core controller, t
   - The latch clears only when HA pushes a new command/band update, preventing voltage-recovery bounce (`+1%` SOC after load stops) from toggling charge/discharge back on.
 
 ### 2. Non-Oscillating 19 A Per-Phase Fuse Guard
-- With `3 × 230 V × 20 A` (`13.8 kW` total, `4.6 kW`/phase) main fuses, a `9 kW` 3-phase charge (`3 kW`/phase) combined with a single-phase household load can trip one phase even when total 3-phase import is under `12 kW`.
+- With `3 × 230 V × 20 A` (`13.8 kW` total, `4.6 kW`/phase) main fuses, a `10 kW` 3-phase charge (`3.33 kW`/phase) combined with a single-phase household load can trip one phase even when total 3-phase import is under `12 kW`.
 - Rather than using an on/off threshold that hunts up and down, the ESP32 subtracts its own actual AC charge power `P_chg,actual = max(0, -inv_active_power)` from the hottest phase `max(L1, L2, L3)` to compute the exact non-battery load and remaining headroom:
   ```text
   P_safe = max(0, P_chg,actual + 3 * (limit_w - max(L1, L2, L3)))
@@ -111,7 +111,7 @@ Originally built as a passive bus sniffer alongside an Enequi Core controller, t
 - Fails safe to `0 W` if any meter or inverter power sensor is `NaN`.
 
 ### 3. Layered Watchdogs & Instant Kill Switch
-1. **Kill switch (`Solis MPC Control Enabled`):** Defaults `ALWAYS_OFF` on boot; turning it `OFF` immediately writes `43136=0, 43135=0` (and restores `43074=110` if zero-export was active). Dry-run diagnostics (`Solis MPC Planned Mode` / `Power`) continue updating while `OFF`.
+1. **Kill switch (`Solis MPC Control Enabled`):** Uses `RESTORE_DEFAULT_OFF` (persists the last armed state across reboots/flashes while booting into safe `Self-Use` `0 W` until the next MPC tick); turning it `OFF` immediately writes `43136=0, 43135=0` (and restores `43074=110` if zero-export was active). Dry-run diagnostics (`Solis MPC Planned Mode` / `Power`) continue updating while `OFF`.
 2. **ESP32 HA watchdog (`20 min`):** AppDaemon presses `Solis MPC Heartbeat` every 15-minute run (even when the command hasn't changed). If the HA API disconnects or `20 min` pass without a refresh, the ESP32 drops to `Self-Use` (`43135=0, 43136=0`).
 3. **Solis hardware watchdog (`~5 min`):** Built into Solis firmware on `43135`/`43136`; if the ESP32 ever hangs or loses power, the inverter automatically reverts to normal `Self-Use` within ~5 minutes.
 
@@ -123,7 +123,7 @@ Originally built as a passive bus sniffer alongside an Enequi Core controller, t
 
 ### 5. LP Optimization & Economics (`battery_mpc.py`)
 - **Action mapping (`map_action_to_solis`):**
-  - `Charge` → ESP32 `Charge` (`[11%, peak]`, fuse-guarded up to `9,000 W`).
+  - `Charge` → ESP32 `Charge` (`[11%, peak]`, fuse-guarded up to `10,000 W`).
   - `Discharge` (cover house load) → ESP32 `Self-Use` (`[trough, 100%]`) so Solis's own fast meter loop matches house load millisecond-by-millisecond with zero unintended grid export, while the ESP32 stops discharge at `soc_min`.
   - `Export` → ESP32 `Discharge` (`[trough, 100%]`, up to `8,000 W`).
   - `Hold` → ESP32 `Hold` (`43135=1, 43136=0`).
