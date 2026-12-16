@@ -93,6 +93,9 @@ class Learner(unittest.TestCase):
         self.assertEqual(m.terminal_energy_value([-0.5, -0.1, -0.2]), 0.0)
         self.assertAlmostEqual(m.terminal_energy_value([1.0, 3.0, 2.0]), 2.0 * m.ETA_DIS, places=9)
         self.assertAlmostEqual(m.terminal_energy_value([1.0, 2.0, 4.0, 10.0]), 3.0 * m.ETA_DIS, places=9)
+        # Uses only the last TERMINAL_PRICE_SLOTS (96) slots and ignores earlier days
+        two_days = [0.5] * m.TERMINAL_PRICE_SLOTS + [2.0] * 48 + [4.0] * 48
+        self.assertAlmostEqual(m.terminal_energy_value(two_days), 3.0 * m.ETA_DIS, places=9)
 
     def test_separates_residual_heating_from_base_load(self):
         path = os.path.join(tempfile.mkdtemp(), "l.json")

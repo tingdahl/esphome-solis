@@ -42,6 +42,7 @@ P_EXP_MAX_KW = 8.0
 ETA_CHG = 0.94
 ETA_DIS = 0.94
 DT = 0.25
+TERMINAL_PRICE_SLOTS = 96
 LOAD_SCALE = 1.0
 
 # --- Heat pump price-aware heating load + base load model ---
@@ -212,13 +213,15 @@ def estimate_residual_heating_kw(temp_c, beta):
 def terminal_energy_value(buy_prices: list) -> float:
     """Value (SEK per internal kWh) of energy left in the battery at horizon end.
 
-    Uses median buy price * ETA_DIS (clamped >= 0): high enough to prevent dumping
-    charge into below-median slots before 14:00 prices arrive, low enough not to
-    force grid charging at above-median prices just to hoard at midnight.
+    Uses median buy price over the last full 24 h (TERMINAL_PRICE_SLOTS) * ETA_DIS
+    (clamped >= 0): invariant as earlier hours of the day roll off, high enough to
+    prevent dumping charge into below-median slots before 14:00 prices arrive, and
+    low enough not to force grid charging at above-median prices just to hoard.
     """
     if not buy_prices:
         return 0.0
-    srt = sorted(buy_prices)
+    window = buy_prices[-TERMINAL_PRICE_SLOTS:]
+    srt = sorted(window)
     mid = len(srt) // 2
     med = srt[mid] if len(srt) % 2 else 0.5 * (srt[mid - 1] + srt[mid])
     return max(0.0, med * ETA_DIS)
@@ -906,7 +909,7 @@ class BatteryMPC(hass.Hass):
         return (self._pmax_cache[doy][utc_slot] / 1000.0) * factor
 
     def solve_lp(self, e0: float, buy_prices: list, sell_prices: list, net_loads_kw: list, cycle_cost: float,
-                 balance_slot=None):
+                 balance_slot=None, terminal_prices=None):
         n = len(buy_prices)
         if n < 2 or len(sell_prices) != n or len(net_loads_kw) != n:
             raise ValueError(f"Invalid LP horizon length: {n}")
@@ -918,6 +921,10 @@ class BatteryMPC(hass.Hass):
             or not all(math.isfinite(x) for x in net_loads_kw)
         ):
             raise ValueError("Non-finite input passed to solve_lp")
+        if terminal_prices is not None and (
+            not terminal_prices or not all(math.isfinite(x) for x in terminal_prices)
+        ):
+            raise ValueError("Invalid terminal_prices passed to solve_lp")
         e0 = max(E_MIN, min(E_MAX, e0))
 
         # Decision variables per slot t:
@@ -927,7 +934,7 @@ class BatteryMPC(hass.Hass):
         # [3n..4n-1]   P_dis(t): battery discharge (kW)
         # Terminal energy E_end = e0 + sum(DT * (ETA_CHG * P_chg - P_dis / ETA_DIS));
         # subtracting v_term * E_end values leftover stored energy at horizon end.
-        v_term = terminal_energy_value(buy_prices)
+        v_term = terminal_energy_value(terminal_prices if terminal_prices is not None else buy_prices)
         half_cycle = 0.5 * cycle_cost
         c = np.zeros(4 * n)
         for t in range(n):
@@ -1112,6 +1119,7 @@ class BatteryMPC(hass.Hass):
             return
 
         parsed_prices = {}
+        all_parsed_prices = {}
         for entry in prices_raw:
             if not isinstance(entry, dict) or "time" not in entry or "price" not in entry:
                 continue
@@ -1125,6 +1133,8 @@ class BatteryMPC(hass.Hass):
                 continue
             if not math.isfinite(buy_price) or not (PRICE_MIN_SEK <= buy_price <= PRICE_MAX_SEK):
                 continue
+            if t_utc not in all_parsed_prices:
+                all_parsed_prices[t_utc] = buy_price + provider_markup * 1.25
             if t_utc >= slot_start and t_utc not in parsed_prices:
                 parsed_prices[t_utc] = (entry["time"], buy_price)
 
@@ -1176,6 +1186,7 @@ class BatteryMPC(hass.Hass):
         res_heat_kw_list = [estimate_residual_heating_kw(f["temp_c"], residual_beta) for f in future]
 
         buy_prices = [f["buy"] for f in future]
+        terminal_buy_prices = [all_parsed_prices[t] for t in sorted(all_parsed_prices)]
         sell_prices = [f["sell"] for f in future]
         net_loads_kw = [
             ((f["base_kw"] + hp_kw + ax_kw + rh_kw) * LOAD_SCALE) - f["solar_kw"]
@@ -1216,14 +1227,16 @@ class BatteryMPC(hass.Hass):
 
         try:
             p_exp, p_chg, p_dis, soc_traj_real = self.solve_lp(
-                e0, buy_prices, sell_prices, net_loads_kw, cycle_cost, balance_slot=balance_slot
+                e0, buy_prices, sell_prices, net_loads_kw, cycle_cost,
+                balance_slot=balance_slot, terminal_prices=terminal_buy_prices,
             )
         except RuntimeError as exc:
             if balance_slot is None:
                 raise
             self.log(f"Top-balance LP constraint skipped ({exc}), retrying unconstrained", level="WARNING")
             p_exp, p_chg, p_dis, soc_traj_real = self.solve_lp(
-                e0, buy_prices, sell_prices, net_loads_kw, cycle_cost, balance_slot=None
+                e0, buy_prices, sell_prices, net_loads_kw, cycle_cost,
+                balance_slot=None, terminal_prices=terminal_buy_prices,
             )
         action, soc_min, soc_max, target_y, target_x = self.derive_band(
             real_soc, p_exp, p_chg, p_dis, soc_traj_real, times
