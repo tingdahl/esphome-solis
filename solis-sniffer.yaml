@@ -87,6 +87,54 @@ sensor:
 
   - platform: modbus_controller
     modbus_controller_id: solis
+    id: bms_chg_current_limit
+    name: "Solis BMS Charge Current Limit"
+    address: 33143
+    register_type: read
+    value_type: U_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    id: bms_dis_current_limit
+    name: "Solis BMS Discharge Current Limit"
+    address: 33144
+    register_type: read
+    value_type: U_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - multiply: 0.1
+
+  - platform: modbus_controller
+    modbus_controller_id: solis
+    id: bms_chg_current_limit_33206
+    name: "Solis BMS Charge Current Limit 33206"
+    address: 33206
+    register_type: read
+    value_type: U_WORD
+    unit_of_measurement: "A"
+    device_class: current
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - multiply: 0.1
+      - or:
+          - delta: 0.5
+          - throttle: 60s
+
+  - platform: modbus_controller
+    modbus_controller_id: solis
     name: "Solis Battery Power"
     address: 33149
     register_type: read

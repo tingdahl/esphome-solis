@@ -12,6 +12,9 @@ from scipy.optimize import linprog
 
 WEATHER_ENTITY = "weather.smhi_home"
 ENT_BAT_SOC = "sensor.energi_solis_inverter_solis_battery_soc"
+ENT_BAT_VOLTAGE = "sensor.energi_solis_inverter_solis_battery_voltage"
+ENT_BMS_CHG_LIMIT = "sensor.energi_solis_inverter_solis_bms_charge_current_limit"
+ENT_BMS_CHG_LIMIT_ALT = "sensor.energi_solis_inverter_solis_bms_charge_current_limit_33206"
 ENT_PRICES = "sensor.nordpool_se3_48h_context"
 ENT_PLAN = "sensor.battery_mpc_plan"
 ENT_SAVINGS = "sensor.battery_mpc_savings"
@@ -36,6 +39,16 @@ BALANCE_FULL_SOC_PCT = 99.0
 E_MIN = BAT_CAPACITY_KWH * (SOC_FLOOR_PCT / 100.0)
 E_MAX = BAT_CAPACITY_KWH * (SOC_CEIL_PCT / 100.0)
 P_CHG_MAX_KW = 10.0
+CHARGE_POWER_HEADROOM_FACTOR = 2.0
+WARMUP_WARM_TEMP_C = 15.0
+WARMUP_MID_TEMP_C = 5.0
+WARMUP_COLD_TEMP_C = -5.0
+WARMUP_MID_START_KW = 3.0
+WARMUP_COLD_START_KW = 1.5
+WARMUP_DECAY = 0.88           # per 15-min slot (~80 min half-life)
+WARMUP_GAIN_KW_PER_KWH = 2.4  # kW unlocked per kWh of active thermal energy W
+WARMUP_MAX_KWH = (P_CHG_MAX_KW - WARMUP_COLD_START_KW) / WARMUP_GAIN_KW_PER_KWH
+BMS_LIMIT_VALID_MAX_SOC = 90.0
 P_IMP_MAX_KW = 12.0  # 3x230V 20A fuses = 13.8 kW; leave ~1.8 kW phase-imbalance headroom
 P_DIS_MAX_KW = 8.0
 P_EXP_MAX_KW = 8.0
@@ -227,17 +240,35 @@ def terminal_energy_value(buy_prices: list) -> float:
     return max(0.0, med * ETA_DIS)
 
 
-def dispatch_charge_kw(p_chg_kw: float, net_load_kw: float) -> float:
+def cold_charge_start_kw(temp_c: float) -> float:
+    """Initial cold-battery charge cap (kW) before self-heating from charging."""
+    if temp_c >= WARMUP_WARM_TEMP_C:
+        return P_CHG_MAX_KW
+    if temp_c >= WARMUP_MID_TEMP_C:
+        frac = (temp_c - WARMUP_MID_TEMP_C) / (WARMUP_WARM_TEMP_C - WARMUP_MID_TEMP_C)
+        return WARMUP_MID_START_KW + frac * (P_CHG_MAX_KW - WARMUP_MID_START_KW)
+    if temp_c >= WARMUP_COLD_TEMP_C:
+        frac = (temp_c - WARMUP_COLD_TEMP_C) / (WARMUP_MID_TEMP_C - WARMUP_COLD_TEMP_C)
+        return WARMUP_COLD_START_KW + frac * (WARMUP_MID_START_KW - WARMUP_COLD_START_KW)
+    return WARMUP_COLD_START_KW
+
+
+def dispatch_charge_kw(p_chg_kw: float, net_load_kw: float, warmup_cap_kw=None) -> float:
     """Return charge power to request from the ESP32.
 
-    If the LP hit its 3-phase import planning cap (P_IMP_MAX_KW), request full
-    P_CHG_MAX_KW so the ESP32's live 19 A per-phase clamp governs speed rather
-    than an idle forecasted load (e.g. NIBE). Otherwise keep p_chg_kw so partial
-    charge slots leave room for cheaper slots ahead.
+    If the LP hit its 3-phase import planning cap (P_IMP_MAX_KW) or its
+    cold-battery warmup cap (warmup_cap_kw), request full P_CHG_MAX_KW so the
+    BMS and live 19 A per-phase clamp govern speed as cells warm / loads vary.
+    Otherwise give partial charge slots 2x headroom (capped at P_CHG_MAX_KW) to
+    recover from BMS cold ramp-up without bursting at full 10 kW on small top-ups.
     """
-    if p_chg_kw > 0.05 and p_chg_kw + net_load_kw >= P_IMP_MAX_KW - 0.05:
+    if p_chg_kw <= 0.05:
+        return p_chg_kw
+    if p_chg_kw + net_load_kw >= P_IMP_MAX_KW - 0.05:
         return P_CHG_MAX_KW
-    return p_chg_kw
+    if warmup_cap_kw is not None and p_chg_kw >= warmup_cap_kw - 0.05:
+        return P_CHG_MAX_KW
+    return min(P_CHG_MAX_KW, p_chg_kw * CHARGE_POWER_HEADROOM_FACTOR)
 
 
 def map_action_to_solis(action: str, p_chg_kw: float, p_dis_kw: float, soc_min: int, soc_max: int):
@@ -254,20 +285,32 @@ def map_action_to_solis(action: str, p_chg_kw: float, p_dis_kw: float, soc_min: 
     return "Self-Use", 0, int(SOC_FLOOR_PCT), int(SOC_CEIL_PCT)
 
 
-def pick_balance_slot(e0: float, buy_prices: list, net_loads_kw: list):
+def pick_balance_slot(e0: float, buy_prices: list, net_loads_kw: list,
+                      temps_c=None, warmth_kwh: float = 0.0, slot0_bms_max_kw=None):
     """Pick the cheapest-to-charge slot index before the best peak to reach 100% SOC."""
     n = len(buy_prices)
     if n < 2:
         return None
+    if temps_c is not None and len(temps_c) != n:
+        raise ValueError(f"temps_c length {len(temps_c)} != horizon length {n}")
     e_cur = max(E_MIN, min(E_MAX, e0))
     e_need = max(0.0, E_MAX - e_cur)
     if e_need <= 1e-4:
         return 0
     e_reach = e_cur
+    w = max(0.0, min(WARMUP_MAX_KWH, float(warmth_kwh)))
     t_earliest = None
     for t in range(n):
-        max_chg_t = min(P_CHG_MAX_KW, max(0.0, P_IMP_MAX_KW - net_loads_kw[t]))
+        if temps_c is not None:
+            cold_t = cold_charge_start_kw(temps_c[t])
+            if t == 0 and slot0_bms_max_kw is not None and math.isfinite(slot0_bms_max_kw) and slot0_bms_max_kw > 0.0:
+                cold_t = min(cold_t, float(slot0_bms_max_kw))
+            warmup_cap_t = min(P_CHG_MAX_KW, cold_t + WARMUP_GAIN_KW_PER_KWH * w)
+        else:
+            warmup_cap_t = P_CHG_MAX_KW
+        max_chg_t = min(warmup_cap_t, max(0.0, P_IMP_MAX_KW - net_loads_kw[t]))
         e_reach = min(E_MAX, e_reach + DT * ETA_CHG * max_chg_t)
+        w = min(WARMUP_MAX_KWH, WARMUP_DECAY * w + max_chg_t * DT)
         if e_reach >= E_MAX - 1e-4:
             t_earliest = t
             break
@@ -791,6 +834,9 @@ def pmax(day_in_year):
 class BatteryMPC(hass.Hass):
     def initialize(self):
         self._pmax_cache = {}
+        self._warmth_kwh = 0.0
+        self._last_warmth_ts = None
+        self._last_warmth_soc = None
         app_dir = os.path.dirname(os.path.abspath(__file__))
         self.learner = LoadLearner(os.path.join(app_dir, "load_learner.json"))
         self.savings = SavingsTracker(os.path.join(app_dir, "battery_savings.json"))
@@ -810,6 +856,26 @@ class BatteryMPC(hass.Hass):
         except (TypeError, ValueError):
             return default
         return v if math.isfinite(v) else default
+
+    def read_bms_max_charge_kw(self, real_soc: float):
+        """Return live BMS charge limit (kW) below CV taper SOC, or None if unavailable."""
+        if real_soc >= BMS_LIMIT_VALID_MAX_SOC:
+            return None
+        bat_v = self.read_float(ENT_BAT_VOLTAGE, float("nan"))
+        if not math.isfinite(bat_v) or not (100.0 <= bat_v <= 800.0):
+            return None
+        lim_a = None
+        for eid in (ENT_BMS_CHG_LIMIT, ENT_BMS_CHG_LIMIT_ALT):
+            val = self.read_float(eid, float("nan"))
+            if math.isfinite(val) and val > 0.1:
+                lim_a = val
+                break
+        if lim_a is None:
+            return None
+        kw = (lim_a * bat_v) / 1000.0
+        if kw < 0.5:
+            return None
+        return min(P_CHG_MAX_KW, kw)
 
     def read_kwh(self, entity_id: str) -> float:
         val = self.get_state(entity_id)
@@ -922,7 +988,8 @@ class BatteryMPC(hass.Hass):
         return (self._pmax_cache[doy][utc_slot] / 1000.0) * factor
 
     def solve_lp(self, e0: float, buy_prices: list, sell_prices: list, net_loads_kw: list, cycle_cost: float,
-                 balance_slot=None, terminal_prices=None):
+                 balance_slot=None, terminal_prices=None, temps_c=None, warmth_kwh: float = 0.0,
+                 slot0_bms_max_kw=None):
         n = len(buy_prices)
         if n < 2 or len(sell_prices) != n or len(net_loads_kw) != n:
             raise ValueError(f"Invalid LP horizon length: {n}")
@@ -938,6 +1005,11 @@ class BatteryMPC(hass.Hass):
             not terminal_prices or not all(math.isfinite(x) for x in terminal_prices)
         ):
             raise ValueError("Invalid terminal_prices passed to solve_lp")
+        if temps_c is not None:
+            if len(temps_c) != n or not all(math.isfinite(x) for x in temps_c):
+                raise ValueError("Invalid temps_c passed to solve_lp")
+            if not math.isfinite(warmth_kwh) or warmth_kwh < 0.0:
+                raise ValueError("Invalid warmth_kwh passed to solve_lp")
         e0 = max(E_MIN, min(E_MAX, e0))
 
         # Decision variables per slot t:
@@ -966,8 +1038,10 @@ class BatteryMPC(hass.Hass):
             A_eq[t, 3 * n + t] = 1.0
 
         # SOC bounds: E_MIN <= e0 + sum(DT * (ETA_CHG * P_chg - P_dis / ETA_DIS)) <= E_MAX
-        A_ub = np.zeros((2 * n, 4 * n))
-        b_ub = np.zeros(2 * n)
+        # Optional thermal warmup bounds: P_chg(t) <= P_cold(T_t) + gamma * W(t)
+        n_ub = 3 * n if temps_c is not None else 2 * n
+        A_ub = np.zeros((n_ub, 4 * n))
+        b_ub = np.zeros(n_ub)
         for t in range(1, n + 1):
             for k in range(t):
                 A_ub[t - 1, 2 * n + k] = DT * ETA_CHG
@@ -981,6 +1055,17 @@ class BatteryMPC(hass.Hass):
             b_ub[n + balance_slot] = -(E_MAX - 1e-4 - e0)
             if balance_slot + 1 < n:
                 b_ub[n + balance_slot + 1] = -(E_MAX - 1e-4 - e0)
+
+        if temps_c is not None:
+            w0 = max(0.0, min(WARMUP_MAX_KWH, float(warmth_kwh)))
+            for t in range(n):
+                cold_t = cold_charge_start_kw(temps_c[t])
+                if t == 0 and slot0_bms_max_kw is not None and math.isfinite(slot0_bms_max_kw) and slot0_bms_max_kw > 0.0:
+                    cold_t = min(cold_t, float(slot0_bms_max_kw))
+                A_ub[2 * n + t, 2 * n + t] = 1.0
+                for k in range(t):
+                    A_ub[2 * n + t, 2 * n + k] = -WARMUP_GAIN_KW_PER_KWH * DT * (WARMUP_DECAY ** (t - 1 - k))
+                b_ub[2 * n + t] = cold_t + WARMUP_GAIN_KW_PER_KWH * w0 * (WARMUP_DECAY ** t)
 
         bounds = (
             [(0.0, max(P_IMP_MAX_KW, net_loads_kw[t])) for t in range(n)]
@@ -1004,24 +1089,53 @@ class BatteryMPC(hass.Hass):
         soc_traj = [round((e / BAT_CAPACITY_KWH) * 100.0, 1) for e in e_traj]
         return p_exp, p_chg, p_dis, soc_traj
 
-    def derive_band(self, current_soc: float, p_exp, p_chg, p_dis, soc_traj: list, times: list):
+    def derive_band(self, current_soc: float, p_exp, p_chg, p_dis, soc_traj: list, times: list,
+                    net_loads_kw=None, warmup_cap0_kw=None, buy_prices=None, warmup_caps_kw=None):
         lo_floor = int(SOC_FLOOR_PCT)
         hi_ceil = int(SOC_CEIL_PCT)
         if p_chg[0] > 0.05:
             action = "Charge"
-            peak = soc_traj[0]
-            for t in range(len(p_chg)):
-                if p_chg[t] > 0.05:
-                    peak = max(peak, soc_traj[t + 1])
-                else:
-                    break
+
+            def cap_at(idx: int):
+                if warmup_caps_kw is not None:
+                    return warmup_caps_kw[idx]
+                return warmup_cap0_kw if idx == 0 else None
+
+            def slot_saturated(idx: int) -> bool:
+                if p_chg[idx] >= P_CHG_MAX_KW - 0.05:
+                    return True
+                if net_loads_kw is not None and p_chg[idx] + net_loads_kw[idx] >= P_IMP_MAX_KW - 0.05:
+                    return True
+                cap = cap_at(idx)
+                return cap is not None and p_chg[idx] >= cap - 0.05
+
+            is_partial = not slot_saturated(0)
             soc_min = lo_floor
-            soc_max = max(lo_floor, min(hi_ceil, int(math.ceil(peak))))
-        elif p_exp[0] > 0.05:
+            if is_partial:
+                peak = soc_traj[1]
+                soc_max = max(lo_floor, min(hi_ceil, int(math.ceil(peak))))
+            else:
+                peak = soc_traj[0]
+                last_t = 0
+                for t in range(len(p_chg)):
+                    if p_chg[t] > 0.05:
+                        peak = max(peak, soc_traj[t + 1])
+                        last_t = t
+                    else:
+                        break
+                has_later_cheaper = buy_prices is not None and any(
+                    p_chg[t] > 0.05 and buy_prices[t] < buy_prices[last_t] - 0.005
+                    for t in range(last_t + 1, len(p_chg))
+                )
+                if slot_saturated(last_t) and not has_later_cheaper:
+                    soc_max = hi_ceil
+                else:
+                    soc_max = max(lo_floor, min(hi_ceil, int(math.ceil(peak))))
+        elif p_dis[0] > 0.05 and p_exp[0] > 0.05:
             action = "Export"
             trough = soc_traj[0]
             for t in range(len(p_exp)):
-                if p_exp[t] > 0.05:
+                if p_dis[t] > 0.05 and p_exp[t] > 0.05:
                     trough = min(trough, soc_traj[t + 1])
                 else:
                     break
@@ -1234,14 +1348,48 @@ class BatteryMPC(hass.Hass):
         )
 
         e0 = BAT_CAPACITY_KWH * (real_soc / 100.0)
+        if self._last_warmth_ts is not None and self._last_warmth_soc is not None:
+            dt_s = now_ts - self._last_warmth_ts
+            if dt_s > 0.0:
+                self._warmth_kwh *= WARMUP_DECAY ** (dt_s / 900.0)
+                if 60.0 <= dt_s <= 3600.0:
+                    chg_in_kwh = max(0.0, (real_soc - self._last_warmth_soc) / 100.0 * BAT_CAPACITY_KWH / ETA_CHG)
+                    self._warmth_kwh += chg_in_kwh
+                self._warmth_kwh = max(0.0, min(WARMUP_MAX_KWH, self._warmth_kwh))
+        self._last_warmth_ts = now_ts
+        self._last_warmth_soc = real_soc
+
+        temps_c = [f["temp_c"] for f in future]
+        bms_max_kw = self.read_bms_max_charge_kw(real_soc)
+        if bms_max_kw is not None:
+            w0 = max(
+                0.0,
+                min(WARMUP_MAX_KWH, (bms_max_kw - cold_charge_start_kw(temps_c[0])) / WARMUP_GAIN_KW_PER_KWH),
+            )
+            self._warmth_kwh = w0
+        else:
+            w0 = self._warmth_kwh
+        cold0 = (
+            min(cold_charge_start_kw(temps_c[0]), bms_max_kw)
+            if bms_max_kw is not None else cold_charge_start_kw(temps_c[0])
+        )
+        warmup_cap0_kw = min(P_CHG_MAX_KW, cold0 + WARMUP_GAIN_KW_PER_KWH * w0)
+
         days_since_full = self.savings.days_since_full(now_ts)
         balance_due = days_since_full >= BALANCE_INTERVAL_DAYS
-        balance_slot = pick_balance_slot(e0, buy_prices, net_loads_kw) if balance_due else None
+        balance_slot = (
+            pick_balance_slot(
+                e0, buy_prices, net_loads_kw,
+                temps_c=temps_c, warmth_kwh=w0, slot0_bms_max_kw=bms_max_kw,
+            )
+            if balance_due else None
+        )
 
         try:
             p_exp, p_chg, p_dis, soc_traj_real = self.solve_lp(
                 e0, buy_prices, sell_prices, net_loads_kw, cycle_cost,
                 balance_slot=balance_slot, terminal_prices=terminal_buy_prices,
+                temps_c=temps_c, warmth_kwh=w0, slot0_bms_max_kw=bms_max_kw,
             )
         except RuntimeError as exc:
             if balance_slot is None:
@@ -1250,12 +1398,28 @@ class BatteryMPC(hass.Hass):
             p_exp, p_chg, p_dis, soc_traj_real = self.solve_lp(
                 e0, buy_prices, sell_prices, net_loads_kw, cycle_cost,
                 balance_slot=None, terminal_prices=terminal_buy_prices,
+                temps_c=temps_c, warmth_kwh=w0, slot0_bms_max_kw=bms_max_kw,
             )
+        w_sim = w0
+        warmup_caps_kw = []
+        for t in range(len(p_chg)):
+            c_t = cold_charge_start_kw(temps_c[t])
+            if t == 0 and bms_max_kw is not None:
+                c_t = min(c_t, bms_max_kw)
+            warmup_caps_kw.append(min(P_CHG_MAX_KW, c_t + WARMUP_GAIN_KW_PER_KWH * w_sim))
+            w_sim = min(WARMUP_MAX_KWH, WARMUP_DECAY * w_sim + float(p_chg[t]) * DT)
+
         action, soc_min, soc_max, target_y, target_x = self.derive_band(
-            real_soc, p_exp, p_chg, p_dis, soc_traj_real, times
+            real_soc, p_exp, p_chg, p_dis, soc_traj_real, times,
+            net_loads_kw=net_loads_kw, warmup_cap0_kw=warmup_cap0_kw,
+            buy_prices=buy_prices, warmup_caps_kw=warmup_caps_kw,
         )
         esp_cmd, target_power_w, esp_soc_min, esp_soc_max = map_action_to_solis(
-            action, dispatch_charge_kw(float(p_chg[0]), net_loads_kw[0]), float(p_dis[0] + p_exp[0]), soc_min, soc_max
+            action,
+            dispatch_charge_kw(float(p_chg[0]), net_loads_kw[0], warmup_cap_kw=warmup_cap0_kw),
+            float(p_dis[0]),
+            soc_min,
+            soc_max,
         )
         self.dispatch_to_solis(
             esp_cmd, target_power_w, esp_soc_min, esp_soc_max, zero_export=(sell_prices[0] < 0.0)
@@ -1275,16 +1439,14 @@ class BatteryMPC(hass.Hass):
         plan_buy = [round(f["buy"], 3) or 0.0001 for f in future]
         plan_sell = [round(f["sell"], 3) or 0.0001 for f in future]
 
-        self.set_state(
-            ENT_PLAN,
-            state=action,
-            attributes={
+        plan_attrs = {
                 "friendly_name": "Battery MPC Plan",
                 "status": "ok",
                 "real_soc": real_soc,
                 "soc_min": soc_min,
                 "soc_max": soc_max,
                 "charge_kw": round(float(p_chg[0]), 2),
+                "warmup_slot0_cap_kw": round(warmup_cap0_kw, 2),
                 "discharge_kw": round(float(p_dis[0]), 2),
                 "export_kw": round(float(p_exp[0]), 2),
                 "forecast_solar_kw": round(future[0]["solar_kw"], 2),
@@ -1312,8 +1474,10 @@ class BatteryMPC(hass.Hass):
                 "plan_load": plan_load,
                 "plan_buy": plan_buy,
                 "plan_sell": plan_sell,
-            },
-        )
+        }
+        if bms_max_kw is not None:
+            plan_attrs["bms_max_charge_kw"] = round(bms_max_kw, 2)
+        self.set_state(ENT_PLAN, state=action, attributes=plan_attrs)
         self.log(
             f"Battery MPC: {action} | SOC {real_soc:.0f}% (band [{soc_min}%, {soc_max}%]) | "
             f"Load {future[0]['base_kw'] + hp_kw_list[0] + annex_kw_list[0] + res_heat_kw_list[0]:.2f} kW "

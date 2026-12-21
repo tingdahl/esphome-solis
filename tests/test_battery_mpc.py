@@ -154,7 +154,11 @@ class _DummyMPC(m.BatteryMPC):
         self.logs = []
         self.service_calls = []
         self.learner = m.LoadLearner(os.path.join(tempfile.mkdtemp(), "l.json"))
+        self.savings = m.SavingsTracker(os.path.join(tempfile.mkdtemp(), "s.json"))
         self._pmax_cache = {}
+        self._warmth_kwh = 0.0
+        self._last_warmth_ts = None
+        self._last_warmth_soc = None
 
     def get_state(self, entity_id, attribute=None):
         val = self._states.get(entity_id)
@@ -202,10 +206,125 @@ class Safeguards(unittest.TestCase):
         self.assertEqual(m.map_action_to_solis("Hold", 0.0, 0.0, 40, 100), ("Hold", 0, 40, 100))
         self.assertEqual(m.map_action_to_solis("Unknown", 0.0, 0.0, 40, 80), ("Self-Use", 0, 11, 100))
 
+    def test_cold_charge_start_kw(self):
+        self.assertEqual(m.cold_charge_start_kw(-7.0), m.WARMUP_COLD_START_KW)
+        self.assertEqual(m.cold_charge_start_kw(-5.0), m.WARMUP_COLD_START_KW)
+        self.assertAlmostEqual(m.cold_charge_start_kw(5.0), m.WARMUP_MID_START_KW, places=9)
+        self.assertAlmostEqual(m.cold_charge_start_kw(10.0), 6.5, places=9)
+        self.assertEqual(m.cold_charge_start_kw(15.0), m.P_CHG_MAX_KW)
+        self.assertEqual(m.cold_charge_start_kw(20.0), m.P_CHG_MAX_KW)
+        vals = [m.cold_charge_start_kw(t) for t in range(-10, 21)]
+        self.assertEqual(vals, sorted(vals))
+
     def test_dispatch_charge_kw(self):
         self.assertEqual(m.dispatch_charge_kw(6.0, 6.0), m.P_CHG_MAX_KW)
-        self.assertEqual(m.dispatch_charge_kw(4.0, 2.0), 4.0)
+        self.assertEqual(m.dispatch_charge_kw(3.0, 2.0), 6.0)
+        self.assertEqual(m.dispatch_charge_kw(8.0, 2.0), m.P_CHG_MAX_KW)
         self.assertEqual(m.dispatch_charge_kw(0.0, 12.5), 0.0)
+        # Warmup-saturated slot requests full P_CHG_MAX_KW; strictly below keeps 2x headroom
+        self.assertEqual(m.dispatch_charge_kw(2.6, 2.0, warmup_cap_kw=2.6), m.P_CHG_MAX_KW)
+        self.assertEqual(m.dispatch_charge_kw(1.5, 2.0, warmup_cap_kw=5.0), 3.0)
+
+    def test_read_bms_max_charge_kw(self):
+        mpc_primary = _DummyMPC({
+            m.ENT_BAT_VOLTAGE: "300.0",
+            m.ENT_BMS_CHG_LIMIT: "17.0",
+            m.ENT_BMS_CHG_LIMIT_ALT: "25.0",
+        })
+        self.assertAlmostEqual(mpc_primary.read_bms_max_charge_kw(50.0), 5.1, places=6)
+        self.assertIsNone(mpc_primary.read_bms_max_charge_kw(m.BMS_LIMIT_VALID_MAX_SOC))
+        mpc_alt = _DummyMPC({
+            m.ENT_BAT_VOLTAGE: "300.0",
+            m.ENT_BMS_CHG_LIMIT: "0.0",
+            m.ENT_BMS_CHG_LIMIT_ALT: "20.0",
+        })
+        self.assertAlmostEqual(mpc_alt.read_bms_max_charge_kw(50.0), 6.0, places=6)
+        mpc_missing = _DummyMPC({m.ENT_BAT_VOLTAGE: "300.0"})
+        self.assertIsNone(mpc_missing.read_bms_max_charge_kw(50.0))
+
+    def test_derive_band_charge_soc_max(self):
+        mpc = _DummyMPC()
+        times = ["2026-12-17T01:00:00+00:00", "2026-12-17T01:15:00+00:00"]
+        zeros = [0.0, 0.0]
+        # Partial slot before a cheaper contiguous slot guards slot 0 instead of block peak
+        action, _, soc_max, _, _ = mpc.derive_band(
+            40.0, zeros, [4.0, 10.0], zeros, [40.0, 48.2, 68.5], times, net_loads_kw=[2.0, 2.0]
+        )
+        self.assertEqual((action, soc_max), ("Charge", 49))
+        # Saturated blocks with no cheaper later charge slot open soc_max to 100%
+        action, _, soc_max, _, _ = mpc.derive_band(
+            40.0, zeros, [10.0, 10.0], zeros, [40.0, 60.4, 80.8], times, net_loads_kw=[2.0, 2.0]
+        )
+        self.assertEqual((action, soc_max), ("Charge", 100))
+        action, _, soc_max, _, _ = mpc.derive_band(
+            40.0, zeros, [6.0, 10.0], zeros, [40.0, 52.2, 72.6], times, net_loads_kw=[6.0, 2.0]
+        )
+        self.assertEqual((action, soc_max), ("Charge", 100))
+        action, _, soc_max, _, _ = mpc.derive_band(
+            40.0, zeros, [2.6, 4.1], zeros, [40.0, 45.3, 53.7], times,
+            net_loads_kw=[2.0, 2.0], warmup_cap0_kw=2.6, warmup_caps_kw=[2.6, 4.1],
+        )
+        self.assertEqual((action, soc_max), ("Charge", 100))
+        # Dec 21 05:15 fuse-saturated last slot avoids premature 92% cutoff
+        action, _, soc_max, _, _ = mpc.derive_band(
+            72.0, zeros, [9.54, 0.0], zeros, [72.0, 91.5, 91.5], times,
+            net_loads_kw=[2.46, 2.46], buy_prices=[2.58, 2.72],
+        )
+        self.assertEqual((action, soc_max), ("Charge", 100))
+        # Saturated block followed by a cheaper future charge slot after Hold saves room
+        times3 = times + ["2026-12-17T01:30:00+00:00"]
+        zeros3 = [0.0, 0.0, 0.0]
+        action, _, soc_max, _, _ = mpc.derive_band(
+            40.0, zeros3, [2.6, 0.0, 10.0], zeros3, [40.0, 45.3, 45.3, 65.7], times3,
+            net_loads_kw=[2.0, 2.0, 2.0], buy_prices=[2.54, 2.60, 2.49],
+            warmup_caps_kw=[2.6, 3.5, 10.0],
+        )
+        self.assertEqual((action, soc_max), ("Charge", 46))
+        # Saturated slot 0 followed by non-saturated partial slot 1 keeps ceil(peak)
+        action, _, soc_max, _, _ = mpc.derive_band(
+            40.0, zeros, [10.0, 3.0], zeros, [40.0, 60.4, 66.5], times, net_loads_kw=[2.0, 2.0]
+        )
+        self.assertEqual((action, soc_max), ("Charge", 67))
+
+    def test_derive_band_pv_surplus_vs_battery_export(self):
+        mpc = _DummyMPC()
+        times = ["2026-06-15T10:00:00+00:00", "2026-06-15T10:15:00+00:00"]
+        # Pure PV surplus with idle battery must return Hold, not Export
+        action, soc_min, _, _, _ = mpc.derive_band(
+            100.0, [4.0, 3.0], [0.0, 0.0], [0.0, 0.0], [100.0, 100.0, 100.0], times
+        )
+        self.assertEqual((action, soc_min), ("Hold", 100))
+        # Active battery export followed by pure PV export stops trough at slot 0
+        action, soc_min, _, _, _ = mpc.derive_band(
+            80.0, [3.0, 2.0], [0.0, 0.0], [4.0, 0.0], [80.0, 70.0, 60.0], times
+        )
+        self.assertEqual((action, soc_min), ("Export", 70))
+
+    def test_export_dispatch_does_not_double_count_p_exp(self):
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        slot0 = now_utc.replace(minute=(now_utc.minute // 15) * 15, second=0, microsecond=0)
+        slot1 = slot0 + datetime.timedelta(minutes=15)
+        mpc = _DummyMPC({
+            m.ENT_BAT_SOC: "80.0",
+            m.ENT_PRICES: {
+                "prices": [
+                    {"time": slot0.isoformat(), "price": 3.5},
+                    {"time": slot1.isoformat(), "price": 2.0},
+                ]
+            },
+        })
+        mpc.solve_lp = lambda *args, **kwargs: (
+            [3.0, 0.0], [0.0, 0.0], [4.0, 0.0], [80.0, 70.0, 70.0]
+        )
+        mpc.run_step({})
+        self.assertIn(
+            ("select/select_option", {"entity_id": m.ENT_MPC_CMD, "option": "Discharge"}),
+            mpc.service_calls,
+        )
+        self.assertIn(
+            ("number/set_value", {"entity_id": m.ENT_MPC_POWER, "value": 4000}),
+            mpc.service_calls,
+        )
 
     def test_run_step_fallback_on_bad_soc_or_prices(self):
         mpc_bad_soc = _DummyMPC({m.ENT_BAT_SOC: "unavailable"})
@@ -305,6 +424,16 @@ class Savings(unittest.TestCase):
         self.assertLess(slot, 20)
         # Unreachable on a 2-slot horizon from E_MIN
         self.assertIsNone(m.pick_balance_slot(m.E_MIN, [1.5, 2.0], [2.0, 2.0]))
+        # Cold warmup makes a 5-slot horizon unreachable at -5C from cold, but reachable when warm
+        short_prices = [1.5, 1.5, 1.5, 1.5, 4.0]
+        short_loads = [2.0] * 5
+        self.assertIsNotNone(m.pick_balance_slot(m.E_MIN, short_prices, short_loads, temps_c=[15.0] * 5))
+        self.assertIsNone(
+            m.pick_balance_slot(m.E_MIN, short_prices, short_loads, temps_c=[-5.0] * 5, warmth_kwh=0.0)
+        )
+        self.assertIsNotNone(
+            m.pick_balance_slot(m.E_MIN, short_prices, short_loads, temps_c=[-5.0] * 5, warmth_kwh=m.WARMUP_MAX_KWH)
+        )
 
 
 if __name__ == "__main__":
