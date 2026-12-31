@@ -18,6 +18,7 @@ ENT_BMS_CHG_LIMIT_ALT = "sensor.energi_solis_inverter_solis_bms_charge_current_l
 ENT_PRICES = "sensor.nordpool_se3_48h_context"
 ENT_PLAN = "sensor.battery_mpc_plan"
 ENT_SAVINGS = "sensor.battery_mpc_savings"
+ENT_SHADOW_SAVINGS = "sensor.battery_mpc_shadow_savings"
 ENT_MPC_CMD = "select.energi_solis_inverter_solis_mpc_command"
 ENT_MPC_POWER = "number.energi_solis_inverter_solis_mpc_target_power"
 ENT_MPC_SOC_MIN = "number.energi_solis_inverter_solis_mpc_soc_min"
@@ -33,6 +34,9 @@ MAX_SLOT_STALENESS_S = 1800
 
 BAT_CAPACITY_KWH = 11.52
 SOC_FLOOR_PCT = 11.0
+SOC_RECOVERY_TRIGGER_PCT = SOC_FLOOR_PCT - 2.0  # 1% deadband at 10%; recover to E_MIN at <= 9%
+SOC_CRITICAL_PCT = 6.0                          # recover as soon as physically reachable at <= 6%
+FLOOR_RECOVERY_DEADLINE_SLOTS = 96              # recover within 24 h (or end of horizon)
 SOC_CEIL_PCT = 100.0
 BALANCE_INTERVAL_DAYS = 14.0
 BALANCE_FULL_SOC_PCT = 99.0
@@ -55,7 +59,7 @@ P_EXP_MAX_KW = 8.0
 ETA_CHG = 0.94
 ETA_DIS = 0.94
 DT = 0.25
-TERMINAL_PRICE_SLOTS = 96
+PRICE_HISTORY_DAYS = 7
 LOAD_SCALE = 1.0
 
 # --- Heat pump price-aware heating load + base load model ---
@@ -226,15 +230,13 @@ def estimate_residual_heating_kw(temp_c, beta):
 def terminal_energy_value(buy_prices: list) -> float:
     """Value (SEK per internal kWh) of energy left in the battery at horizon end.
 
-    Uses median buy price over the last full 24 h (TERMINAL_PRICE_SLOTS) * ETA_DIS
-    (clamped >= 0): invariant as earlier hours of the day roll off, high enough to
-    prevent dumping charge into below-median slots before 14:00 prices arrive, and
-    low enough not to force grid charging at above-median prices just to hoard.
+    Uses the pure median of the supplied rolling price history (typically 7 days
+    from PriceHistory) * ETA_DIS, clamped >= 0: smooths out single-day price dips
+    and spikes without letting a few extreme hours skew the reference.
     """
     if not buy_prices:
         return 0.0
-    window = buy_prices[-TERMINAL_PRICE_SLOTS:]
-    srt = sorted(window)
+    srt = sorted(buy_prices)
     mid = len(srt) // 2
     med = srt[mid] if len(srt) % 2 else 0.5 * (srt[mid - 1] + srt[mid])
     return max(0.0, med * ETA_DIS)
@@ -285,15 +287,51 @@ def map_action_to_solis(action: str, p_chg_kw: float, p_dis_kw: float, soc_min: 
     return "Self-Use", 0, int(SOC_FLOOR_PCT), int(SOC_CEIL_PCT)
 
 
+def floor_recovery_plan(e0: float, net_loads_kw: list, temps_c=None,
+                        warmth_kwh: float = 0.0, slot0_bms_max_kw=None):
+    """Return (e0_lp, e_lower) for LP-native recovery to E_MIN when SOC drops below trigger."""
+    n = len(net_loads_kw)
+    e_raw = max(0.0, min(E_MAX, e0))
+    soc0_pct = (e_raw / BAT_CAPACITY_KWH) * 100.0
+    if soc0_pct > SOC_RECOVERY_TRIGGER_PCT:
+        return max(E_MIN, e_raw), [E_MIN] * n
+    e_reach = e_raw
+    w = max(0.0, min(WARMUP_MAX_KWH, float(warmth_kwh)))
+    t_earliest = None
+    for t in range(n):
+        if temps_c is not None:
+            cold_t = cold_charge_start_kw(temps_c[t])
+            if t == 0 and slot0_bms_max_kw is not None and math.isfinite(slot0_bms_max_kw) and slot0_bms_max_kw > 0.0:
+                cold_t = min(cold_t, float(slot0_bms_max_kw))
+            warmup_cap_t = min(P_CHG_MAX_KW, cold_t + WARMUP_GAIN_KW_PER_KWH * w)
+        else:
+            warmup_cap_t = P_CHG_MAX_KW
+        max_chg_t = min(warmup_cap_t, max(0.0, P_IMP_MAX_KW - net_loads_kw[t]))
+        e_reach = min(E_MAX, e_reach + DT * ETA_CHG * max_chg_t)
+        w = min(WARMUP_MAX_KWH, WARMUP_DECAY * w + max_chg_t * DT)
+        if e_reach >= E_MIN - 1e-6:
+            t_earliest = t
+            break
+    if t_earliest is None:
+        return e_raw, [e_raw] * (n - 1) + [max(e_raw, e_reach - 1e-4)]
+    deadline = (
+        t_earliest
+        if soc0_pct <= SOC_CRITICAL_PCT
+        else max(t_earliest, min(n, FLOOR_RECOVERY_DEADLINE_SLOTS) - 1)
+    )
+    return e_raw, [e_raw if t < deadline else (E_MIN - 1e-4) for t in range(n)]
+
+
 def pick_balance_slot(e0: float, buy_prices: list, net_loads_kw: list,
-                      temps_c=None, warmth_kwh: float = 0.0, slot0_bms_max_kw=None):
+                      temps_c=None, warmth_kwh: float = 0.0, slot0_bms_max_kw=None,
+                      terminal_prices=None):
     """Pick the cheapest-to-charge slot index before the best peak to reach 100% SOC."""
     n = len(buy_prices)
     if n < 2:
         return None
     if temps_c is not None and len(temps_c) != n:
         raise ValueError(f"temps_c length {len(temps_c)} != horizon length {n}")
-    e_cur = max(E_MIN, min(E_MAX, e0))
+    e_cur = max(0.0, min(E_MAX, e0))
     e_need = max(0.0, E_MAX - e_cur)
     if e_need <= 1e-4:
         return 0
@@ -317,7 +355,7 @@ def pick_balance_slot(e0: float, buy_prices: list, net_loads_kw: list,
     if t_earliest is None:
         return None
     k_slots = max(1, int(math.ceil(e_need / (DT * ETA_CHG * P_CHG_MAX_KW))))
-    v_term_price = terminal_energy_value(buy_prices) / ETA_DIS
+    v_term_price = terminal_energy_value(terminal_prices if terminal_prices else buy_prices) / ETA_DIS
     best_slot = t_earliest
     best_score = -float("inf")
     for t in range(t_earliest, n):
@@ -663,6 +701,232 @@ class SavingsTracker:
         return max(0.0, (ts - self.last_full_ts) / 86400.0)
 
 
+class ShadowTracker(SavingsTracker):
+    """Counterfactual MPC simulator & savings tracker on the real load/PV/prices."""
+
+    def __init__(self, path):
+        self.sim_soc = None
+        self.warmth_kwh = 0.0
+        self.sim_imp_kwh = 0.0
+        self.sim_exp_kwh = 0.0
+        self.last_real = None
+        self.last_cmd = None
+        super().__init__(path)
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return
+            soc = data.get("sim_soc")
+            if (
+                not isinstance(soc, bool)
+                and isinstance(soc, (int, float))
+                and math.isfinite(soc)
+                and 0.0 <= soc <= 100.0
+            ):
+                self.sim_soc = float(soc)
+            wk = data.get("warmth_kwh", 0.0)
+            if not isinstance(wk, bool) and isinstance(wk, (int, float)) and math.isfinite(wk):
+                self.warmth_kwh = max(0.0, min(WARMUP_MAX_KWH, float(wk)))
+            for attr in ("sim_imp_kwh", "sim_exp_kwh"):
+                v = data.get(attr, 0.0)
+                if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0.0:
+                    setattr(self, attr, float(v))
+            lr = data.get("last_real")
+            req_real = ("ts", "soc", "imp", "exp")
+            if isinstance(lr, dict) and all(
+                not isinstance(lr.get(k), bool)
+                and isinstance(lr.get(k), (int, float))
+                and math.isfinite(lr[k])
+                for k in req_real
+            ):
+                self.last_real = {k: float(lr[k]) for k in req_real}
+            lc = data.get("last_cmd")
+            req_cmd = ("soc_min", "soc_max", "charge_kw", "export_kw", "warmup_cap_kw")
+            if (
+                isinstance(lc, dict)
+                and isinstance(lc.get("action"), str)
+                and all(
+                    not isinstance(lc.get(k), bool)
+                    and isinstance(lc.get(k), (int, float))
+                    and math.isfinite(lc[k])
+                    for k in req_cmd
+                )
+            ):
+                self.last_cmd = {"action": lc["action"], **{k: float(lc[k]) for k in req_cmd}}
+        except Exception:
+            pass
+
+    def _save(self):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({
+                    "total_sek": self.total_sek,
+                    "today_sek": self.today_sek,
+                    "today_key": self.today_key,
+                    "month_sek": self.month_sek,
+                    "month_key": self.month_key,
+                    "stored_kwh": self.stored_kwh,
+                    "cost_basis_sek": self.cost_basis_sek,
+                    "discharged_kwh": self.discharged_kwh,
+                    "last_full_ts": self.last_full_ts,
+                    "last": self.last,
+                    "sim_soc": self.sim_soc,
+                    "warmth_kwh": self.warmth_kwh,
+                    "sim_imp_kwh": self.sim_imp_kwh,
+                    "sim_exp_kwh": self.sim_exp_kwh,
+                    "last_real": self.last_real,
+                    "last_cmd": self.last_cmd,
+                }, fh)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def advance(self, ts, real_soc, imp_kwh, exp_kwh, buy_price, sell_price, local_dt):
+        """Advance virtual SOC over the elapsed interval using realized net house load."""
+        vals = (ts, real_soc, imp_kwh, exp_kwh, buy_price, sell_price)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vals):
+            return 0.0
+        if not (0.0 <= real_soc <= 100.0):
+            return 0.0
+
+        cur_real = {"ts": float(ts), "soc": float(real_soc), "imp": float(imp_kwh), "exp": float(exp_kwh)}
+        if self.sim_soc is None or self.last_real is None:
+            self.sim_soc = float(real_soc)
+            self.warmth_kwh = 0.0
+            self.sim_imp_kwh = 0.0
+            self.sim_exp_kwh = 0.0
+            self.last_real = cur_real
+            return super().update(
+                ts, self.sim_soc, buy_price, sell_price, self.sim_imp_kwh, self.sim_exp_kwh, local_dt
+            )
+
+        prev_real = self.last_real
+        self.last_real = cur_real
+        dt_s = float(ts) - prev_real["ts"]
+        dt_h = dt_s / 3600.0
+
+        if (
+            0.02 <= dt_h <= 1.0
+            and (imp_kwh - prev_real["imp"]) >= -1e-6
+            and (exp_kwh - prev_real["exp"]) >= -1e-6
+        ):
+            d_imp = max(0.0, imp_kwh - prev_real["imp"])
+            d_exp = max(0.0, exp_kwh - prev_real["exp"])
+            de_real = ((real_soc - prev_real["soc"]) / 100.0) * BAT_CAPACITY_KWH
+            bat_ac_net = -(de_real / ETA_CHG) if de_real > 0.0 else (-de_real) * ETA_DIS
+            net_load_kwh = max(-P_EXP_MAX_KW * dt_h, min(25.0 * dt_h, d_imp - d_exp + bat_ac_net))
+            net_load_kw = net_load_kwh / dt_h
+
+            self.warmth_kwh = max(0.0, min(WARMUP_MAX_KWH, self.warmth_kwh * (WARMUP_DECAY ** (dt_s / 900.0))))
+
+            cmd = self.last_cmd
+            action = cmd["action"] if cmd is not None else "Hold"
+            de_sim = 0.0
+            sim_net_grid = net_load_kwh
+
+            if action == "Charge":
+                max_chg_kw = min(cmd["charge_kw"], cmd["warmup_cap_kw"], max(0.0, P_IMP_MAX_KW - net_load_kw))
+                max_int_add = max(0.0, (cmd["soc_max"] - self.sim_soc) / 100.0 * BAT_CAPACITY_KWH)
+                ac_chg = min(max_chg_kw * dt_h, max_int_add / ETA_CHG)
+                de_sim = ac_chg * ETA_CHG
+                sim_net_grid = net_load_kwh + ac_chg
+            elif action == "Discharge":
+                if net_load_kwh > 0.0:
+                    max_int_out = max(0.0, (self.sim_soc - cmd["soc_min"]) / 100.0 * BAT_CAPACITY_KWH)
+                    ac_dis = min(net_load_kwh, P_DIS_MAX_KW * dt_h, max_int_out * ETA_DIS)
+                    de_sim = -ac_dis / ETA_DIS
+                    sim_net_grid = net_load_kwh - ac_dis
+                else:
+                    max_int_add = max(0.0, (cmd["soc_max"] - self.sim_soc) / 100.0 * BAT_CAPACITY_KWH)
+                    ac_chg = min(-net_load_kwh, cmd["warmup_cap_kw"] * dt_h, max_int_add / ETA_CHG)
+                    de_sim = ac_chg * ETA_CHG
+                    sim_net_grid = net_load_kwh + ac_chg
+            elif action == "Export":
+                max_int_out = max(0.0, (self.sim_soc - cmd["soc_min"]) / 100.0 * BAT_CAPACITY_KWH)
+                ac_dis = min(min(P_DIS_MAX_KW, cmd["export_kw"]) * dt_h, max_int_out * ETA_DIS)
+                de_sim = -ac_dis / ETA_DIS
+                sim_net_grid = net_load_kwh - ac_dis
+
+            self.sim_soc = max(0.0, min(SOC_CEIL_PCT, self.sim_soc + (de_sim / BAT_CAPACITY_KWH) * 100.0))
+            if de_sim > 0.0:
+                self.warmth_kwh = max(0.0, min(WARMUP_MAX_KWH, self.warmth_kwh + de_sim / ETA_CHG))
+            self.sim_imp_kwh += max(0.0, sim_net_grid)
+            self.sim_exp_kwh += max(0.0, -sim_net_grid)
+
+        return super().update(
+            ts, self.sim_soc, buy_price, sell_price, self.sim_imp_kwh, self.sim_exp_kwh, local_dt
+        )
+
+    def record_command(self, action, soc_min, soc_max, charge_kw, export_kw, warmup_cap_kw):
+        self.last_cmd = {
+            "action": str(action),
+            "soc_min": float(soc_min),
+            "soc_max": float(soc_max),
+            "charge_kw": float(charge_kw),
+            "export_kw": float(export_kw),
+            "warmup_cap_kw": float(warmup_cap_kw),
+        }
+        self._save()
+
+
+class PriceHistory:
+    """Persists a rolling window of 15-minute all-in buy prices on disk."""
+
+    def __init__(self, path, window_days=PRICE_HISTORY_DAYS):
+        self.path = path
+        self.window_s = window_days * 86400
+        self.slots = {}  # {int_epoch_s: float_buy_price}
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+            raw_slots = data.get("slots", {}) if isinstance(data, dict) else {}
+            if isinstance(raw_slots, dict):
+                for k, v in raw_slots.items():
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        continue
+                    try:
+                        ts = int(k)
+                        price = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(price) and PRICE_MIN_SEK <= price <= PRICE_MAX_SEK:
+                        self.slots[ts] = price
+        except Exception:
+            pass
+
+    def _save(self):
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w") as fh:
+                json.dump({"slots": {str(k): v for k, v in self.slots.items()}}, fh)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def update(self, now_ts: float, slot_prices_by_dt: dict) -> list:
+        changed = False
+        for dt_utc, price in slot_prices_by_dt.items():
+            if isinstance(price, bool) or not isinstance(price, (int, float)):
+                continue
+            p = float(price)
+            if not math.isfinite(p) or not (PRICE_MIN_SEK <= p <= PRICE_MAX_SEK):
+                continue
+            ts = int(dt_utc.timestamp())
+            if self.slots.get(ts) != p:
+                self.slots[ts] = p
+                changed = True
+        cutoff = int(now_ts - self.window_s)
+        stale = [ts for ts in self.slots if ts < cutoff]
+        for ts in stale:
+            del self.slots[ts]
+            changed = True
+        if changed:
+            self._save()
+        return [p for _, p in sorted(self.slots.items())]
+
+
 # --- Clear-sky maximum PV output model (Uddevalla) ---
 _LAT, _LON = 58.3455, 11.9440
 _A, _K, _C, _TILT, _PAZ = 4709.42, 0.0899577, 0.184167, 9.31728, 223.105
@@ -840,6 +1104,8 @@ class BatteryMPC(hass.Hass):
         app_dir = os.path.dirname(os.path.abspath(__file__))
         self.learner = LoadLearner(os.path.join(app_dir, "load_learner.json"))
         self.savings = SavingsTracker(os.path.join(app_dir, "battery_savings.json"))
+        self.shadow = ShadowTracker(os.path.join(app_dir, "battery_shadow.json"))
+        self.price_history = PriceHistory(os.path.join(app_dir, "price_history.json"))
         self.run_in(self.run_step, 5)
         for minute in (0, 15, 30, 45):
             self.run_hourly(self.run_step, f"00:{minute:02d}:00")
@@ -1010,14 +1276,16 @@ class BatteryMPC(hass.Hass):
                 raise ValueError("Invalid temps_c passed to solve_lp")
             if not math.isfinite(warmth_kwh) or warmth_kwh < 0.0:
                 raise ValueError("Invalid warmth_kwh passed to solve_lp")
-        e0 = max(E_MIN, min(E_MAX, e0))
+        e0_lp, e_lower = floor_recovery_plan(
+            e0, net_loads_kw, temps_c=temps_c, warmth_kwh=warmth_kwh, slot0_bms_max_kw=slot0_bms_max_kw
+        )
 
         # Decision variables per slot t:
         # [0..n-1]     P_imp(t): grid import (kW)
         # [n..2n-1]    P_exp(t): grid export (kW)
         # [2n..3n-1]   P_chg(t): battery charge (kW)
         # [3n..4n-1]   P_dis(t): battery discharge (kW)
-        # Terminal energy E_end = e0 + sum(DT * (ETA_CHG * P_chg - P_dis / ETA_DIS));
+        # Terminal energy E_end = e0_lp + sum(DT * (ETA_CHG * P_chg - P_dis / ETA_DIS));
         # subtracting v_term * E_end values leftover stored energy at horizon end.
         v_term = terminal_energy_value(terminal_prices if terminal_prices is not None else buy_prices)
         half_cycle = 0.5 * cycle_cost
@@ -1037,7 +1305,7 @@ class BatteryMPC(hass.Hass):
             A_eq[t, 2 * n + t] = -1.0
             A_eq[t, 3 * n + t] = 1.0
 
-        # SOC bounds: E_MIN <= e0 + sum(DT * (ETA_CHG * P_chg - P_dis / ETA_DIS)) <= E_MAX
+        # SOC bounds: e_lower[t] <= e0_lp + sum(DT * (ETA_CHG * P_chg - P_dis / ETA_DIS)) <= E_MAX
         # Optional thermal warmup bounds: P_chg(t) <= P_cold(T_t) + gamma * W(t)
         n_ub = 3 * n if temps_c is not None else 2 * n
         A_ub = np.zeros((n_ub, 4 * n))
@@ -1048,13 +1316,13 @@ class BatteryMPC(hass.Hass):
                 A_ub[t - 1, 3 * n + k] = -DT / ETA_DIS
                 A_ub[n + t - 1, 2 * n + k] = -DT * ETA_CHG
                 A_ub[n + t - 1, 3 * n + k] = DT / ETA_DIS
-            b_ub[t - 1] = E_MAX - e0
-            b_ub[n + t - 1] = -(E_MIN - e0)
+            b_ub[t - 1] = E_MAX - e0_lp
+            b_ub[n + t - 1] = -(e_lower[t - 1] - e0_lp)
 
         if balance_slot is not None and 0 <= balance_slot < n:
-            b_ub[n + balance_slot] = -(E_MAX - 1e-4 - e0)
+            b_ub[n + balance_slot] = -(E_MAX - 1e-4 - e0_lp)
             if balance_slot + 1 < n:
-                b_ub[n + balance_slot + 1] = -(E_MAX - 1e-4 - e0)
+                b_ub[n + balance_slot + 1] = -(E_MAX - 1e-4 - e0_lp)
 
         if temps_c is not None:
             w0 = max(0.0, min(WARMUP_MAX_KWH, float(warmth_kwh)))
@@ -1081,10 +1349,11 @@ class BatteryMPC(hass.Hass):
         p_chg = res.x[2 * n:3 * n]
         p_dis = res.x[3 * n:4 * n]
 
-        e_traj = [e0]
+        e_traj = [e0_lp]
+        e_traj_min = min(e0_lp, E_MIN)
         for t in range(n):
             e_next = e_traj[-1] + DT * (ETA_CHG * p_chg[t] - p_dis[t] / ETA_DIS)
-            e_traj.append(max(E_MIN, min(E_MAX, e_next)))
+            e_traj.append(max(e_traj_min, min(E_MAX, e_next)))
 
         soc_traj = [round((e / BAT_CAPACITY_KWH) * 100.0, 1) for e in e_traj]
         return p_exp, p_chg, p_dis, soc_traj
@@ -1313,7 +1582,6 @@ class BatteryMPC(hass.Hass):
         res_heat_kw_list = [estimate_residual_heating_kw(f["temp_c"], residual_beta) for f in future]
 
         buy_prices = [f["buy"] for f in future]
-        terminal_buy_prices = [all_parsed_prices[t] for t in sorted(all_parsed_prices)]
         sell_prices = [f["sell"] for f in future]
         net_loads_kw = [
             ((f["base_kw"] + hp_kw + ax_kw + rh_kw) * LOAD_SCALE) - f["solar_kw"]
@@ -1322,13 +1590,15 @@ class BatteryMPC(hass.Hass):
         times = [f["time"] for f in future]
 
         now_ts = time.time()
+        local_dt = datetime.now(LOCAL_TZ)
+        terminal_buy_prices = self.price_history.update(now_ts, all_parsed_prices) or buy_prices
         try:
             imp_kwh = self.read_kwh(ENT_IMPORT)
             exp_kwh = self.read_kwh(ENT_EXPORT)
         except ValueError:
             imp_kwh = exp_kwh = float("nan")
         self.savings.update(
-            now_ts, real_soc, buy_prices[0], sell_prices[0], imp_kwh, exp_kwh, datetime.now(LOCAL_TZ)
+            now_ts, real_soc, buy_prices[0], sell_prices[0], imp_kwh, exp_kwh, local_dt
         )
         self.set_state(
             ENT_SAVINGS,
@@ -1381,6 +1651,7 @@ class BatteryMPC(hass.Hass):
             pick_balance_slot(
                 e0, buy_prices, net_loads_kw,
                 temps_c=temps_c, warmth_kwh=w0, slot0_bms_max_kw=bms_max_kw,
+                terminal_prices=terminal_buy_prices,
             )
             if balance_due else None
         )
@@ -1464,6 +1735,8 @@ class BatteryMPC(hass.Hass):
                 "smhi_slots_loaded": len(smhi_hourly),
                 "current_buy_price": round(buy_prices[0], 3),
                 "current_sell_price": round(sell_prices[0], 3),
+                "terminal_price_ref": round(terminal_energy_value(terminal_buy_prices) / ETA_DIS, 3),
+                "price_history_slots": len(terminal_buy_prices),
                 "horizon_target_soc": target_y,
                 "horizon_target_time": target_x,
                 "days_since_full_charge": f"{days_since_full:.1f}",
@@ -1485,3 +1758,90 @@ class BatteryMPC(hass.Hass):
             f"+ ResHeat {res_heat_kw_list[0]:.2f} @ {future[0]['temp_c']:.1f}C) | "
             f"Solar {future[0]['solar_kw']:.2f} kW | Buy {buy_prices[0]:.2f} / Sell {sell_prices[0]:.2f}"
         )
+        self._update_shadow(
+            now_ts, local_dt, real_soc, imp_kwh, exp_kwh,
+            buy_prices, sell_prices, net_loads_kw, times, temps_c,
+            cycle_cost, terminal_buy_prices,
+        )
+
+    def _update_shadow(self, now_ts, local_dt, real_soc, imp_kwh, exp_kwh,
+                       buy_prices, sell_prices, net_loads_kw, times, temps_c,
+                       cycle_cost, terminal_buy_prices):
+        """Run counterfactual shadow MPC on independent virtual SOC for benchmarking."""
+        try:
+            self.shadow.advance(
+                now_ts, real_soc, imp_kwh, exp_kwh, buy_prices[0], sell_prices[0], local_dt
+            )
+            if self.shadow.sim_soc is None:
+                return
+            sim_e0 = BAT_CAPACITY_KWH * (self.shadow.sim_soc / 100.0)
+            sim_w0 = self.shadow.warmth_kwh
+            sim_warmup_cap0_kw = min(
+                P_CHG_MAX_KW, cold_charge_start_kw(temps_c[0]) + WARMUP_GAIN_KW_PER_KWH * sim_w0
+            )
+            sim_days_since_full = self.shadow.days_since_full(now_ts)
+            sim_balance_due = sim_days_since_full >= BALANCE_INTERVAL_DAYS
+            sim_balance_slot = (
+                pick_balance_slot(
+                    sim_e0, buy_prices, net_loads_kw,
+                    temps_c=temps_c, warmth_kwh=sim_w0, terminal_prices=terminal_buy_prices,
+                )
+                if sim_balance_due else None
+            )
+            try:
+                sp_exp, sp_chg, sp_dis, sp_soc_traj = self.solve_lp(
+                    sim_e0, buy_prices, sell_prices, net_loads_kw, cycle_cost,
+                    balance_slot=sim_balance_slot, terminal_prices=terminal_buy_prices,
+                    temps_c=temps_c, warmth_kwh=sim_w0,
+                )
+            except RuntimeError as exc:
+                if sim_balance_slot is None:
+                    raise
+                self.log(f"Shadow top-balance LP constraint skipped ({exc}), retrying unconstrained", level="WARNING")
+                sp_exp, sp_chg, sp_dis, sp_soc_traj = self.solve_lp(
+                    sim_e0, buy_prices, sell_prices, net_loads_kw, cycle_cost,
+                    balance_slot=None, terminal_prices=terminal_buy_prices,
+                    temps_c=temps_c, warmth_kwh=sim_w0,
+                )
+            w_sim = sim_w0
+            sim_warmup_caps_kw = []
+            for t in range(len(sp_chg)):
+                c_t = cold_charge_start_kw(temps_c[t])
+                sim_warmup_caps_kw.append(min(P_CHG_MAX_KW, c_t + WARMUP_GAIN_KW_PER_KWH * w_sim))
+                w_sim = min(WARMUP_MAX_KWH, WARMUP_DECAY * w_sim + float(sp_chg[t]) * DT)
+            sim_action, sim_soc_min, sim_soc_max, _, _ = self.derive_band(
+                self.shadow.sim_soc, sp_exp, sp_chg, sp_dis, sp_soc_traj, times,
+                net_loads_kw=net_loads_kw, warmup_cap0_kw=sim_warmup_cap0_kw,
+                buy_prices=buy_prices, warmup_caps_kw=sim_warmup_caps_kw,
+            )
+            self.shadow.record_command(
+                sim_action,
+                sim_soc_min,
+                sim_soc_max,
+                dispatch_charge_kw(float(sp_chg[0]), net_loads_kw[0], warmup_cap_kw=sim_warmup_cap0_kw),
+                float(sp_dis[0]),
+                sim_warmup_cap0_kw,
+            )
+            self.set_state(
+                ENT_SHADOW_SAVINGS,
+                state=f"{self.shadow.total_sek:.2f}",
+                attributes={
+                    "friendly_name": "Battery MPC Shadow Savings",
+                    "unit_of_measurement": "SEK",
+                    "device_class": "monetary",
+                    "state_class": "total",
+                    "today_sek": f"{self.shadow.today_sek:.2f}",
+                    "month_sek": f"{self.shadow.month_sek:.2f}",
+                    "total_sek": f"{self.shadow.total_sek:.2f}",
+                    "stored_kwh": f"{self.shadow.stored_kwh:.2f}",
+                    "cost_basis_sek": f"{self.shadow.cost_basis_sek:.2f}",
+                    "discharged_kwh": f"{self.shadow.discharged_kwh:.2f}",
+                    "sim_soc": round(self.shadow.sim_soc, 1),
+                    "sim_action": sim_action,
+                    "sim_soc_min": sim_soc_min,
+                    "sim_soc_max": sim_soc_max,
+                    "days_since_full_charge": f"{sim_days_since_full:.1f}",
+                },
+            )
+        except Exception as exc:
+            self.log(f"Shadow MPC update skipped ({exc})", level="WARNING")

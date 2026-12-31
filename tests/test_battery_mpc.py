@@ -93,9 +93,38 @@ class Learner(unittest.TestCase):
         self.assertEqual(m.terminal_energy_value([-0.5, -0.1, -0.2]), 0.0)
         self.assertAlmostEqual(m.terminal_energy_value([1.0, 3.0, 2.0]), 2.0 * m.ETA_DIS, places=9)
         self.assertAlmostEqual(m.terminal_energy_value([1.0, 2.0, 4.0, 10.0]), 3.0 * m.ETA_DIS, places=9)
-        # Uses only the last TERMINAL_PRICE_SLOTS (96) slots and ignores earlier days
-        two_days = [0.5] * m.TERMINAL_PRICE_SLOTS + [2.0] * 48 + [4.0] * 48
-        self.assertAlmostEqual(m.terminal_energy_value(two_days), 3.0 * m.ETA_DIS, places=9)
+        # Multi-day median stays anchored when one cheap day follows 6 normal days
+        week = [2.40] * (96 * 6) + [0.80] * 96
+        self.assertAlmostEqual(m.terminal_energy_value(week), 2.40 * m.ETA_DIS, places=9)
+
+    def test_price_history_persists_deduplicates_and_prunes(self):
+        path = os.path.join(tempfile.mkdtemp(), "p.json")
+        t_end = datetime.datetime(2026, 12, 27, 12, 0, tzinfo=datetime.timezone.utc)
+        # Pre-populate with a corrupt entry alongside valid history
+        with open(path, "w") as fh:
+            json.dump({"slots": {"bad": 2.0, str(int((t_end - datetime.timedelta(days=8)).timestamp())): 9.9}}, fh)
+        hist = m.PriceHistory(path)
+        slots = {}
+        for i in range(96 * 6):
+            dt = t_end - datetime.timedelta(minutes=15 * (96 * 7 - 1 - i))
+            slots[dt] = 2.40
+        for q in range(96):
+            dt = t_end - datetime.timedelta(minutes=15 * (95 - q))
+            slots[dt] = 0.80
+        vals = hist.update(t_end.timestamp(), slots)
+        self.assertEqual(len(vals), 96 * 7)
+        self.assertAlmostEqual(m.terminal_energy_value(vals), 2.40 * m.ETA_DIS, places=9)
+        # Repeated update deduplicates without inflating slot count
+        vals_dup = hist.update(t_end.timestamp(), slots)
+        self.assertEqual(len(vals_dup), 96 * 7)
+        # Reloaded instance preserves exact history and pruned stale/corrupt records
+        reloaded = m.PriceHistory(path)
+        self.assertEqual(len(reloaded.slots), 96 * 7)
+        self.assertAlmostEqual(
+            m.terminal_energy_value([p for _, p in sorted(reloaded.slots.items())]),
+            2.40 * m.ETA_DIS,
+            places=9,
+        )
 
     def test_separates_residual_heating_from_base_load(self):
         path = os.path.join(tempfile.mkdtemp(), "l.json")
@@ -155,6 +184,8 @@ class _DummyMPC(m.BatteryMPC):
         self.service_calls = []
         self.learner = m.LoadLearner(os.path.join(tempfile.mkdtemp(), "l.json"))
         self.savings = m.SavingsTracker(os.path.join(tempfile.mkdtemp(), "s.json"))
+        self.shadow = m.ShadowTracker(os.path.join(tempfile.mkdtemp(), "sh.json"))
+        self.price_history = m.PriceHistory(os.path.join(tempfile.mkdtemp(), "p.json"))
         self._pmax_cache = {}
         self._warmth_kwh = 0.0
         self._last_warmth_ts = None
@@ -285,6 +316,52 @@ class Safeguards(unittest.TestCase):
             40.0, zeros, [10.0, 3.0], zeros, [40.0, 60.4, 66.5], times, net_loads_kw=[2.0, 2.0]
         )
         self.assertEqual((action, soc_max), ("Charge", 67))
+
+    def test_floor_recovery_plan(self):
+        # Normal SOC and 10% deadband clamp to E_MIN without forcing recovery
+        e0_ok, lb_ok = m.floor_recovery_plan(m.BAT_CAPACITY_KWH * 0.50, [2.0] * 10)
+        self.assertAlmostEqual(e0_ok, m.BAT_CAPACITY_KWH * 0.50, places=6)
+        self.assertEqual(lb_ok, [m.E_MIN] * 10)
+        e0_db, lb_db = m.floor_recovery_plan(m.BAT_CAPACITY_KWH * 0.10, [2.0] * 10)
+        self.assertAlmostEqual(e0_db, m.E_MIN, places=6)
+        self.assertEqual(lb_db, [m.E_MIN] * 10)
+
+        # 9% over 48 slots (< 96): keep true e0, hold >= e0 until slot 47, require E_MIN at slot 47
+        e9 = m.BAT_CAPACITY_KWH * 0.09
+        e0_48, lb_48 = m.floor_recovery_plan(e9, [2.0] * 48)
+        self.assertAlmostEqual(e0_48, e9, places=6)
+        self.assertEqual(lb_48[:47], [e9] * 47)
+        self.assertAlmostEqual(lb_48[47], m.E_MIN - 1e-4, places=6)
+
+        # 9% over 120 slots (> 96): enforce E_MIN from slot 95 onward (24 h deadline)
+        e0_120, lb_120 = m.floor_recovery_plan(e9, [2.0] * 120)
+        self.assertAlmostEqual(e0_120, e9, places=6)
+        self.assertEqual(lb_120[:95], [e9] * 95)
+        self.assertEqual(lb_120[95:], [m.E_MIN - 1e-4] * 25)
+
+        # Critical 5% cold at -5C needs 2 slots to reach 11% -> feasible at slot 0, E_MIN from slot 1
+        e5 = m.BAT_CAPACITY_KWH * 0.05
+        e0_crit, lb_crit = m.floor_recovery_plan(e5, [2.0] * 4, temps_c=[-5.0] * 4, warmth_kwh=0.0)
+        self.assertAlmostEqual(e0_crit, e5, places=6)
+        self.assertAlmostEqual(lb_crit[0], e5, places=6)
+        self.assertEqual(lb_crit[1:], [m.E_MIN - 1e-4] * 3)
+
+        # Unreachable horizon stays feasible at e_raw
+        e0_unreach, lb_unreach = m.floor_recovery_plan(e9, [13.0, 13.0])
+        self.assertAlmostEqual(e0_unreach, e9, places=6)
+        self.assertEqual(lb_unreach, [e9, e9])
+
+        # derive_band maps 9% -> 11% recovery charge to ("Charge", 11, 11) and wait to ("Hold", 11, 100)
+        mpc = _DummyMPC()
+        times = ["2026-12-27T10:00:00+00:00", "2026-12-27T10:15:00+00:00"]
+        action_chg, smin_chg, smax_chg, _, _ = mpc.derive_band(
+            9.0, [0.0, 0.0], [1.0, 0.0], [0.0, 0.0], [9.0, 11.0, 11.0], times, net_loads_kw=[2.0, 2.0]
+        )
+        self.assertEqual((action_chg, smin_chg, smax_chg), ("Charge", 11, 11))
+        action_hold, smin_hold, smax_hold, _, _ = mpc.derive_band(
+            9.0, [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [9.0, 9.0, 11.0], times, net_loads_kw=[2.0, 2.0]
+        )
+        self.assertEqual((action_hold, smin_hold, smax_hold), ("Hold", 11, 100))
 
     def test_derive_band_pv_surplus_vs_battery_export(self):
         mpc = _DummyMPC()
@@ -434,6 +511,101 @@ class Savings(unittest.TestCase):
         self.assertIsNotNone(
             m.pick_balance_slot(m.E_MIN, short_prices, short_loads, temps_c=[-5.0] * 5, warmth_kwh=m.WARMUP_MAX_KWH)
         )
+
+    def test_shadow_tracker_grid_arbitrage_and_persistence(self):
+        path = os.path.join(tempfile.mkdtemp(), "sh.json")
+        sh = m.ShadowTracker(path)
+        t0 = datetime.datetime(2027, 1, 1, 2, 0, tzinfo=TZ)
+        # Cold start syncs virtual SOC to real SOC
+        self.assertEqual(sh.advance(t0.timestamp(), m.SOC_FLOOR_PCT, 0.0, 0.0, 1.0, 0.2, t0), 0.0)
+        self.assertAlmostEqual(sh.sim_soc, m.SOC_FLOOR_PCT, places=6)
+
+        # Command shadow to charge at 8 kW (real battery stays idle at 11%)
+        sh.record_command("Charge", 11, 100, 8.0, 0.0, 10.0)
+        t1 = t0 + datetime.timedelta(minutes=15)
+        # House uses 2 kW (0.5 kWh over 15 min) while real battery is idle -> d_imp = 0.5
+        self.assertEqual(sh.advance(t1.timestamp(), m.SOC_FLOOR_PCT, 0.5, 0.0, 3.0, 0.5, t1), 0.0)
+        ac_chg = 8.0 * 0.25  # 2.0 kWh AC in
+        de_chg = ac_chg * m.ETA_CHG
+        expected_soc = m.SOC_FLOOR_PCT + (de_chg / m.BAT_CAPACITY_KWH) * 100.0
+        self.assertAlmostEqual(sh.sim_soc, expected_soc, places=6)
+        self.assertAlmostEqual(sh.sim_imp_kwh, 0.5 + ac_chg, places=6)
+
+        # Now real battery (Tibber) discharges to cover the entire 1.0 kWh house load (d_imp = 0)
+        sh.record_command("Discharge", 11, 100, 0.0, 0.0, 10.0)
+        t2 = t1 + datetime.timedelta(minutes=15)
+        real_dis_int = 1.0 / m.ETA_DIS
+        real_soc_t2 = m.SOC_FLOOR_PCT - (real_dis_int / m.BAT_CAPACITY_KWH) * 100.0
+        delta = sh.advance(t2.timestamp(), real_soc_t2, 0.5, 0.0, 3.0, 0.5, t2)
+        # Shadow covers full 1.0 kWh house load (cost basis 2.0 kWh * 1.0 SEK = 2.0 SEK, rev 1.0 * 3.0)
+        ac_dis = 1.0
+        out_int = ac_dis / m.ETA_DIS
+        expected_delta = ac_dis * 3.0 - (out_int / de_chg) * (ac_chg * 1.0)
+        self.assertAlmostEqual(delta, expected_delta, places=4)
+        self.assertAlmostEqual(sh.total_sek, expected_delta, places=4)
+        self.assertAlmostEqual(sh.discharged_kwh, ac_dis, places=6)
+
+        # Reloading from disk preserves full shadow state and totals
+        reloaded = m.ShadowTracker(path)
+        self.assertAlmostEqual(reloaded.total_sek, expected_delta, places=4)
+        self.assertAlmostEqual(reloaded.sim_soc, sh.sim_soc, places=6)
+        self.assertAlmostEqual(reloaded.sim_imp_kwh, sh.sim_imp_kwh, places=6)
+        self.assertEqual(reloaded.last_cmd["action"], "Discharge")
+
+    def test_shadow_tracker_pv_surplus_export_hold_and_caps(self):
+        path = os.path.join(tempfile.mkdtemp(), "sh2.json")
+        sh = m.ShadowTracker(path)
+        t0 = datetime.datetime(2027, 6, 1, 10, 0, tzinfo=TZ)
+        sh.advance(t0.timestamp(), 50.0, 0.0, 0.0, 2.0, 0.5, t0)
+
+        # Hold keeps sim_soc unchanged even if grid imports
+        sh.record_command("Hold", 50, 100, 0.0, 0.0, 10.0)
+        t1 = t0 + datetime.timedelta(minutes=15)
+        sh.advance(t1.timestamp(), 50.0, 1.0, 0.0, 2.0, 0.5, t1)
+        self.assertAlmostEqual(sh.sim_soc, 50.0, places=6)
+
+        # Charge capped by fuse headroom (P_IMP_MAX_KW=12 - net_load=9 -> 3 kW), warmup cap, and soc_max
+        sh.record_command("Charge", 11, 100, 10.0, 0.0, 10.0)
+        t2 = t1 + datetime.timedelta(minutes=15)
+        sh.advance(t2.timestamp(), 50.0, 3.25, 0.0, 2.0, 0.5, t2)  # 2.25 kWh / 0.25 h = 9 kW load
+        self.assertAlmostEqual(sh.sim_soc, 50.0 + (3.0 * 0.25 * m.ETA_CHG / m.BAT_CAPACITY_KWH) * 100.0, places=5)
+
+        soc_before_warmup = sh.sim_soc
+        sh.record_command("Charge", 11, 100, 10.0, 0.0, 2.0)
+        t3 = t2 + datetime.timedelta(minutes=15)
+        sh.advance(t3.timestamp(), 50.0, 3.25, 0.0, 2.0, 0.5, t3)  # 0 kW load -> warmup cap 2 kW binds
+        self.assertAlmostEqual(
+            sh.sim_soc, soc_before_warmup + (2.0 * 0.25 * m.ETA_CHG / m.BAT_CAPACITY_KWH) * 100.0, places=5
+        )
+
+        # Charge capped by soc_max
+        cap_soc = sh.sim_soc + 1.0
+        sh.record_command("Charge", 11, cap_soc, 10.0, 0.0, 10.0)
+        t4 = t3 + datetime.timedelta(minutes=15)
+        sh.advance(t4.timestamp(), 50.0, 3.25, 0.0, 2.0, 0.5, t4)
+        self.assertAlmostEqual(sh.sim_soc, cap_soc, places=5)
+
+        # Discharge (Self-Use) absorbs PV surplus (net_load = -1.0 kWh) valued at prev sell_price (0.50);
+        # pass buy=3.0, sell=1.5 at t5 so the upcoming [t5, t6] Export interval uses those prices.
+        basis_before_pv = sh.cost_basis_sek
+        soc_before_pv = sh.sim_soc
+        sh.record_command("Discharge", 11, 100, 0.0, 0.0, 10.0)
+        t5 = t4 + datetime.timedelta(minutes=15)
+        sh.advance(t5.timestamp(), 50.0, 3.25, 1.0, 3.0, 1.5, t5)  # d_exp = 1.0 kWh PV surplus
+        self.assertAlmostEqual(sh.sim_soc, soc_before_pv + (1.0 * m.ETA_CHG / m.BAT_CAPACITY_KWH) * 100.0, places=5)
+        self.assertAlmostEqual(sh.cost_basis_sek - basis_before_pv, 1.0 * 0.5, places=6)
+
+        # Export splits revenue between house load (0.5 kWh @ buy=3.0) and grid export (0.5 kWh @ sell=1.5)
+        stored_before = sh.stored_kwh
+        basis_before_exp = sh.cost_basis_sek
+        sh.record_command("Export", 11, 100, 0.0, 4.0, 10.0)
+        t6 = t5 + datetime.timedelta(minutes=15)
+        # House uses 0.5 kWh (d_imp=+0.5, d_exp=0), shadow exports 1.0 kWh AC -> 0.5 to house, 0.5 to grid
+        delta_exp = sh.advance(t6.timestamp(), 50.0, 3.75, 1.0, 3.0, 1.5, t6)
+        out_int = 1.0 / m.ETA_DIS
+        expected_cost = basis_before_exp * (out_int / stored_before)
+        expected_rev = 0.5 * 3.0 + 0.5 * 1.5
+        self.assertAlmostEqual(delta_exp, expected_rev - expected_cost, places=4)
 
 
 if __name__ == "__main__":
